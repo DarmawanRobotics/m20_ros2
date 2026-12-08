@@ -43,7 +43,9 @@ import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import BatteryState, Imu, JointState, NavSatFix, NavSatStatus
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 try:  # Galactic and later
@@ -280,6 +282,10 @@ class M20DriverNode(Node):
         self._joint_pub = self.create_publisher(JointState, 'joint_states', 10)
         self._battery_pub = self.create_publisher(BatteryState, 'battery', 10)
         self._gps_pub = self.create_publisher(NavSatFix, 'gps/fix', 10)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._charge_pub = self.create_publisher(String, 'charge_state', latched)
+        self._charge_state = None
 
         # cmd_vel and the velocity timer, the emergency stop and the other services each have
         # their own group: a blocking service never delays the watchdog or the emergency stop
@@ -296,6 +302,8 @@ class M20DriverNode(Node):
             'release_emergency_stop': self.release_emergency_stop,
             'regular_mode': self.regular_mode,
             'control_right': self.control_right,
+            'dock': self.command_handler('dock', *COMMANDS['charge_start'][:2], 'charge_start'),
+            'undock': self.undock,
             'sleep': lambda seq: self.set_sleep(True, seq),
             'wake': lambda seq: self.set_sleep(False, seq),
             'sync_time': self.sync_time,
@@ -776,6 +784,15 @@ class M20DriverNode(Node):
             return self.call(message, items, f'{name} sent', seq)
         return handler
 
+    def undock(self, seq: int):
+        """Leave the dock (contract): charge_cancel while going to the dock, else charge_stop."""
+        basic = self.latest_basic()
+        if basic is not None and basic.charge == 1:
+            message, items, _ = COMMANDS['charge_cancel']
+            return self.call(message, items, 'undock: going to the dock cancelled', seq)
+        message, items, _ = COMMANDS['charge_stop']
+        return self.call(message, items, 'undock: leaving the dock', seq)
+
     def regular_mode(self, seq: int):
         """Regular usage mode; lifts a navigation_mode or assist_mode hold once confirmed."""
         holds = self._gate.hold_seq
@@ -977,10 +994,14 @@ class M20DriverNode(Node):
         msg.capacity = float('nan')
         msg.design_capacity = float('nan')
         msg.present = True
-        if charging is None:
-            msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_UNKNOWN
-        elif charging:
+        basic = self.latest_basic()
+        charge = basic.charge if basic is not None else None
+        if charging or charge == 2:                     # a battery or the dock says charging
             msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_CHARGING
+        elif charge == 5:                               # on the dock, no current
+            msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_NOT_CHARGING
+        elif charging is None:
+            msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_UNKNOWN
         else:
             msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_DISCHARGING
         msg.location = ', '.join(b.name for b in device.batteries)
@@ -1093,6 +1114,15 @@ class M20DriverNode(Node):
         status.level, status.message = self.state_level(values)
         status.values = [KeyValue(key=k, value=str(v)) for k, v in values.items()]
         self._state_pub.publish(status)
+        self.publish_charge_state()
+
+    def publish_charge_state(self):
+        """Publish charge_state (latched) when the reported charge state changes."""
+        basic = self.latest_basic()
+        state = p.contract_charge_state(basic.charge if basic is not None else None)
+        if state is not None and state != self._charge_state:
+            self._charge_state = state
+            self._charge_pub.publish(String(data=state))
 
     def publish_invalid(self):
         """Publish the parameter errors as state and diagnostics (the driver did not start)."""

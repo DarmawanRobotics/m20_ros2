@@ -786,3 +786,38 @@ def test_odom_stops_when_the_reports_stop(ros):
     rig.got['odom'].clear()
     time.sleep(0.5)
     assert rig.got['odom'] == []
+
+
+def test_dock_undock_and_charge_state(ros):
+    """The dock service is charge_start, undock cancels or stops it; charge_state is latched."""
+    robot = FakeM20(motion_state=RL)
+    rig = start(ros, robot)
+    states = []
+    qos_mod = pytest.importorskip('rclpy.qos')
+    qos = qos_mod.QoSProfile(depth=1, reliability=qos_mod.ReliabilityPolicy.RELIABLE,
+                             durability=qos_mod.DurabilityPolicy.TRANSIENT_LOCAL)
+    std_msgs = pytest.importorskip('std_msgs.msg')
+    rig.listener.create_subscription(std_msgs.String, 'charge_state',
+                                     lambda msg: states.append(msg.data), qos)
+    assert wait_for(lambda: states and states[-1] == 'idle')
+    begin = time.monotonic()
+    response = rig.call('dock')
+    assert response.success, response.message
+    assert [items['Charge'] for items in robot.since(begin, p.CHARGE)] == [p.CHARGE_START]
+    assert 'charge_start' in rig.node._gate.holds
+    assert wait_for(lambda: states[-1] == 'docking')
+    assert rig.call('undock').success                           # docking: cancel
+    assert robot.since(begin, p.CHARGE)[-1]['Charge'] == p.CHARGE_CANCEL
+    assert wait_for(lambda: states[-1] == 'idle')
+    robot.charge = 2                                            # on the dock, charging
+    assert wait_for(lambda: states[-1] == 'charging')
+    assert wait_for(lambda: rig.got['battery'] and rig.got['battery'][-1].power_supply_status
+                    == sensor_msgs.BatteryState.POWER_SUPPLY_STATUS_CHARGING)
+    assert rig.got['battery'][-1].present
+    assert rig.call('undock').success                           # charging: leave the dock
+    assert robot.since(begin, p.CHARGE)[-1]['Charge'] == p.CHARGE_STOP
+    assert wait_for(lambda: states[-1] == 'undocking')
+    late = []                                                   # a late subscriber gets it
+    rig.listener.create_subscription(std_msgs.String, 'charge_state',
+                                     lambda msg: late.append(msg.data), qos)
+    assert wait_for(lambda: late == [states[-1]])

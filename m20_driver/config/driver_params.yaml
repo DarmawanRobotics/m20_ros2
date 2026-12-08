@@ -64,6 +64,11 @@
     odom_frame: odom
     base_frame: base_link
     imu_frame: imu_link
+    imu_source: topic                 # topic: the robot's own imu_input_topic (200 Hz) republished
+                                      # in imu_frame, the imu topic appears with its first
+                                      # message; protocol: attitude and rates of the motion
+                                      # report (10 Hz); none
+    imu_input_topic: /IMU
     gps_frame: base_link              # gps/fix header (the description has no GPS frame)
     publish_tf: false                 # odom -> base_link TF from the dead-reckoned odometry
     odom_rate_hz: 20.0                # odom at a fixed rate (motion reports: 10 Hz); the pose of

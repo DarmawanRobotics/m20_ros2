@@ -69,6 +69,7 @@ class Rig:
             'rl_timeout_sec': 3.0,
             'transition_timeout_sec': 3.0,
             'response_timeout_sec': 1.0,
+            'imu_source': 'protocol',     # the report's IMU (no /IMU on the loopback)
         }
         params.update(overrides)
         namespace = f'm20_test_{os.getpid()}_{next(RIGS)}'     # no cross-talk between tests
@@ -821,3 +822,30 @@ def test_dock_undock_and_charge_state(ros):
     rig.listener.create_subscription(std_msgs.String, 'charge_state',
                                      lambda msg: late.append(msg.data), qos)
     assert wait_for(lambda: late == [states[-1]])
+
+
+def test_imu_relays_the_robots_imu_topic(ros):
+    """imu_source topic: imu appears with the first /IMU message, in imu_link, at its rate."""
+    topic = f'/imu_in_{os.getpid()}_{next(RIGS)}'
+    rig = driving_rig(ros, imu_source='topic', imu_input_topic=topic)
+    time.sleep(0.5)
+    assert rig.got['imu'] == []
+    assert not rig.node.count_publishers(rig.node.get_namespace() + '/imu')
+    source = rig.listener.create_publisher(sensor_msgs.Imu, topic, 10)
+    msg = sensor_msgs.Imu()
+    msg.header.frame_id = 'vendor_imu'
+    msg.angular_velocity.z = 0.25
+    begin = time.monotonic()
+    while time.monotonic() - begin < 1.0:
+        source.publish(msg)
+        time.sleep(0.01)
+    assert wait_for(lambda: len(rig.got['imu']) > 30)
+    imu = rig.got['imu'][-1]
+    assert imu.header.frame_id == 'imu_link' and imu.angular_velocity.z == 0.25
+    assert imu.header.stamp.sec != 0
+
+
+def test_imu_source_is_checked(ros):
+    """An unknown imu_source stops the driver before it contacts the robot."""
+    rig = start(ros, imu_source='vendor')
+    assert rig.node.invalid and rig.server.heartbeats == 0

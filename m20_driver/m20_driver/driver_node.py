@@ -43,7 +43,7 @@ import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import BatteryState, Imu, JointState, NavSatFix, NavSatStatus
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -127,7 +127,10 @@ STRING_PARAMS = {
     'imu_frame': 'imu_link',
     'gps_frame': 'base_link',
     'stand_up_gait': '',
+    'imu_source': 'topic',
+    'imu_input_topic': '/IMU',
 }
+IMU_SOURCES = ('topic', 'protocol', 'none')
 INT_PARAMS = {
     'robot_port': p.UDP_PORT,
     'local_port': 0,
@@ -166,6 +169,10 @@ def validate(v: dict):
         errors.append(f'sleep_minutes must be a whole number (is {minutes!r})')
     if v['angle_unit'] not in ('auto', 'rad', 'deg'):
         errors.append(f'angle_unit {v["angle_unit"]!r}: auto, rad or deg')
+    if v['imu_source'] not in IMU_SOURCES:
+        errors.append(f'imu_source {v["imu_source"]!r}: topic, protocol or none')
+    if v['imu_source'] == 'topic' and not v['imu_input_topic'].strip():
+        errors.append('imu_source topic needs imu_input_topic (the robot\'s /IMU)')
     if not errors:
         if v['cmd_timeout_sec'] < 2.0 / v['cmd_rate_hz']:
             errors.append(f'cmd_timeout_sec {v["cmd_timeout_sec"]} is shorter than two command '
@@ -278,7 +285,14 @@ class M20DriverNode(Node):
             self._tf = TransformBroadcaster(self)
 
         self._odom_pub = self.create_publisher(Odometry, 'odom', 10)
-        self._imu_pub = self.create_publisher(Imu, 'imu', 10)
+        # imu: the robot's own /IMU (200 Hz) republished in imu_frame, created at its first
+        # message; or the motion report's attitude and rates (10 Hz); or none
+        self._imu_source = v['imu_source']
+        self._imu_pub = (self.create_publisher(Imu, 'imu', 10)
+                         if self._imu_source == 'protocol' else None)
+        if self._imu_source == 'topic':
+            self.create_subscription(Imu, v['imu_input_topic'], self.on_imu,
+                                     qos_profile_sensor_data)
         self._joint_pub = self.create_publisher(JointState, 'joint_states', 10)
         self._battery_pub = self.create_publisher(BatteryState, 'battery', 10)
         self._gps_pub = self.create_publisher(NavSatFix, 'gps/fix', 10)
@@ -874,7 +888,8 @@ class M20DriverNode(Node):
             unit = self._angles.unit
         stamp = self.get_clock().now().to_msg()
         if motion is not None and new_motion:
-            self._imu_pub.publish(self.imu(motion, unit, stamp))
+            if self._imu_source == 'protocol':
+                self._imu_pub.publish(self.imu(motion, unit, stamp))
             if motion.joints is not None:
                 self._joint_pub.publish(self.joint_state(motion, wheels, stamp))
         if device is not None and new_device:
@@ -928,6 +943,16 @@ class M20DriverNode(Node):
             t.transform.rotation = msg.pose.pose.orientation
             self._tf.sendTransform(t)
         return msg
+
+    def on_imu(self, msg: Imu):
+        """Republish the robot's /IMU in imu_frame; imu appears with its first message."""
+        if self._imu_pub is None:
+            self._imu_pub = self.create_publisher(Imu, 'imu', 10)
+            self.get_logger().info(f'{self._v["imu_input_topic"]} arriving: republished as imu')
+        msg.header.frame_id = self._v['imu_frame']
+        if msg.header.stamp.sec == 0 and msg.header.stamp.nanosec == 0:
+            msg.header.stamp = self.get_clock().now().to_msg()
+        self._imu_pub.publish(msg)
 
     def imu(self, motion, unit, stamp) -> Imu:
         """Attitude (unknown until the angle unit is), rates and acceleration as reported."""

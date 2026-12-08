@@ -61,6 +61,7 @@ HUNG_SEC = 1.0              # velocity loop silent this long: heartbeats pause
 SIGN_CHECK_SEC = 2.0
 SDK_MOVING = (0.25, 0.25, 1.0)   # the official client's isMoving: |LinearX|, |LinearY|, |OmegaZ|
 SHUTDOWN_ZEROS = 3
+CONTROL_CONFIRM_SEC = 3.0   # control_right: the usage mode reported (basic status, 2 Hz)
 FIRMWARE_UNKNOWN = 'unknown (not in the protocol)'
 MODELS = {'STD': 'Lynx M20', 'PRO': 'Lynx M20 Pro'}   # basic status Version
 
@@ -291,6 +292,7 @@ class M20DriverNode(Node):
             'rl_control': self.rl_control,
             'release_emergency_stop': self.release_emergency_stop,
             'regular_mode': self.regular_mode,
+            'control_right': self.control_right,
             'sleep': lambda seq: self.set_sleep(True, seq),
             'wake': lambda seq: self.set_sleep(False, seq),
             'sync_time': self.sync_time,
@@ -780,6 +782,37 @@ class M20DriverNode(Node):
             if error is not None:
                 text += f', but {error}'
         return ok, text
+
+    def control_right(self, seq: int):
+        """
+        Take the robot's control (driver contract): the usage mode the velocity path needs.
+
+        The M20 has no control lease: the mode request ends a takeover the way regular_mode
+        does (its holds lifted, the latch cleared once the robot reports the mode).
+        """
+        if not self.connected():
+            return False, 'no reports from the robot'
+        mode = p.name_of(p.USAGE_MODES, self._control_mode)
+        held, _ = self.control()
+        if not held:
+            basic = self.latest_basic()
+            if basic is None or basic.usage_mode != self._control_mode:
+                ok, text = self.regular_mode(seq)
+                if not ok:
+                    return False, text
+                reached = self.wait_until(lambda: self.control()[0]
+                                          or self._gate.control_lost() == 'axis_owner_other',
+                                          CONTROL_CONFIRM_SEC, seq)
+                if reached == 'aborted':
+                    return False, 'aborted by emergency_stop'
+        held, reason = self.control()
+        if held:
+            return True, (f'control held ({mode} mode); the M20 has no control lease: a '
+                          f'takeover in the app or remote shows as control not held')
+        if reason == 'axis_owner_other':
+            return False, ('another client holds the axis channel (E006): it is free again '
+                           'once cmd_vel paused')
+        return False, f'control not held: {reason}'
 
     def query_sleep(self, seq: int):
         """Read the robot's sleep settings (1101/7); None when it does not answer."""

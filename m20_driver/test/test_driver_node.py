@@ -738,3 +738,29 @@ def test_invalid_parameters_still_publish_diagnostics(ros):
     status = driver_status(rig, connected='false')
     assert status.level == diagnostic_msgs.DiagnosticStatus.ERROR
     assert 'cmd_rate_hz' in status.message
+
+
+def test_control_right_takes_back_a_takeover(ros):
+    """Takeover to navigation mode: control_right asks for regular mode, control held again."""
+    robot = FakeM20(motion_state=RL)
+    robot.errors = []
+    rig = start(ros, robot)
+    assert wait_for(lambda: rig.state(connected='true', usage_mode='regular'))
+    robot.usage_mode = p.USAGE_NAVIGATION                       # the app takes over
+    assert wait_for(lambda: driver_status(rig, control='not held'))
+    assert rig.state(usage_mode='navigation') is not None
+    start_time = time.monotonic()
+    response = rig.call('control_right')
+    assert response.success, response.message
+    assert 'control held' in response.message
+    assert [items['Mode'] for items in robot.since(start_time, p.USAGE_MODE)] == [0]
+    assert wait_for(lambda: driver_status(rig, control='held'))
+    assert rig.call('control_right').success                    # held: nothing sent
+    assert len(robot.since(start_time, p.USAGE_MODE)) == 1
+
+
+def test_control_right_fails_without_a_robot(ros):
+    """No reports: control_right says so."""
+    rig = start(ros, port=9)
+    response = rig.call('control_right')
+    assert not response.success and 'no reports' in response.message

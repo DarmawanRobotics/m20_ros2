@@ -65,6 +65,14 @@ jobs:
             echo "::error title=Failing tests::$msg"
             exit 1
           fi
+      - name: velocity_via nav_cmd (drdds built)
+        run: |
+          source /opt/ros/foxy/setup.bash
+          colcon build --packages-select drdds --cmake-args -DM20_BUILD_DRDDS=ON \
+            --event-handlers console_cohesion+
+          source install/setup.bash
+          cd src/m20_ros2/m20_driver
+          python3 -m pytest -q test/test_driver_node.py -k nav_cmd
       - name: Smoke test (the launch file against the simulated robot)
         run: |
           source /opt/ros/foxy/setup.bash

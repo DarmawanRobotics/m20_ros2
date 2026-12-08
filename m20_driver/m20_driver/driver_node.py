@@ -33,9 +33,9 @@ from m20_driver.link import RobotLink
 from m20_driver.motion import (
     GAIT_NAMES,
     is_motion,
-    NAV_HOLDS,
     RobotView,
     SpeedEstimator,
+    VELOCITY_PATHS,
     VelocityConfig,
     VelocityGate,
 )
@@ -83,13 +83,19 @@ MOTION_SERVICES = {
 SITTING_STATES = (p.MOTION_SIT, p.MOTION_IDLE, p.MOTION_SOFT_ESTOP, p.MOTION_DAMPING)
 # Plain commands: name -> (message, items, hold set before sending)
 COMMANDS = {
-    'navigation_mode': (p.USAGE_MODE, p.usage_mode_items(p.USAGE_NAVIGATION), 'navigation_mode'),
-    'assist_mode': (p.USAGE_MODE, p.usage_mode_items(p.USAGE_ASSIST), 'assist_mode'),
     'lights_on': (p.LIGHTS, p.lights_items(True, True), None),
     'lights_off': (p.LIGHTS, p.lights_items(False, False), None),
     'charge_start': (p.CHARGE, p.charge_items(p.CHARGE_START), 'charge_start'),
     'charge_stop': (p.CHARGE, p.charge_items(p.CHARGE_STOP), None),
     'charge_cancel': (p.CHARGE, p.charge_items(p.CHARGE_CANCEL), None),   # from the SDK
+}
+
+# Usage mode services: name -> mode. The one the velocity path needs lifts the holds of the
+# others; the others hold (axis: navigation_mode, assist_mode; nav_cmd: regular_mode, assist_mode)
+MODE_SERVICES = {
+    'regular_mode': p.USAGE_REGULAR,
+    'navigation_mode': p.USAGE_NAVIGATION,
+    'assist_mode': p.USAGE_ASSIST,
 }
 
 FLOAT_PARAMS = {
@@ -99,6 +105,7 @@ FLOAT_PARAMS = {
     'cmd_timeout': 0.0,             # the driver contract's names: set (> 0), they win over
     'control_frequency': 0.0,       # cmd_timeout_sec and cmd_rate_hz
     'odom_rate_hz': 20.0,
+    'nav_cmd_rate_hz': 10.0,
     'stop_burst_sec': 0.5,
     'max_vx': 1.0,
     'max_vy': 0.5,
@@ -111,7 +118,8 @@ FLOAT_PARAMS = {
     'transition_timeout_sec': 10.0,
     'low_battery': 0.2,
 }
-POSITIVE = ('heartbeat_hz', 'cmd_rate_hz', 'cmd_timeout_sec', 'odom_rate_hz', 'stop_burst_sec',
+POSITIVE = ('heartbeat_hz', 'cmd_rate_hz', 'cmd_timeout_sec', 'odom_rate_hz', 'nav_cmd_rate_hz',
+            'stop_burst_sec',
             'max_vx', 'max_vy', 'max_wz', 'state_hz', 'state_timeout_sec', 'response_timeout_sec',
             'stand_timeout_sec', 'rl_timeout_sec', 'transition_timeout_sec')
 BOOL_PARAMS = {
@@ -134,6 +142,8 @@ STRING_PARAMS = {
     'stand_up_gait': '',
     'imu_source': 'topic',
     'imu_input_topic': '/IMU',
+    'velocity_via': 'axis',
+    'nav_cmd_topic': '/NAV_CMD',
 }
 IMU_SOURCES = ('topic', 'protocol', 'none')
 INT_PARAMS = {
@@ -174,14 +184,19 @@ def validate(v: dict):
         errors.append(f'sleep_minutes must be a whole number (is {minutes!r})')
     if v['angle_unit'] not in ('auto', 'rad', 'deg'):
         errors.append(f'angle_unit {v["angle_unit"]!r}: auto, rad or deg')
+    if v['velocity_via'] not in VELOCITY_PATHS:
+        errors.append(f'velocity_via {v["velocity_via"]!r}: axis or nav_cmd')
+    elif v['velocity_via'] == 'nav_cmd' and not v['nav_cmd_topic'].strip():
+        errors.append('velocity_via nav_cmd needs nav_cmd_topic (the robot\'s /NAV_CMD)')
     if v['imu_source'] not in IMU_SOURCES:
         errors.append(f'imu_source {v["imu_source"]!r}: topic, protocol or none')
     if v['imu_source'] == 'topic' and not v['imu_input_topic'].strip():
         errors.append('imu_source topic needs imu_input_topic (the robot\'s /IMU)')
     if not errors:
-        if v['cmd_timeout_sec'] < 2.0 / v['cmd_rate_hz']:
+        rate = 'nav_cmd_rate_hz' if v['velocity_via'] == 'nav_cmd' else 'cmd_rate_hz'
+        if v['cmd_timeout_sec'] < 2.0 / v[rate]:
             errors.append(f'cmd_timeout_sec {v["cmd_timeout_sec"]} is shorter than two command '
-                          f'periods ({2.0 / v["cmd_rate_hz"]:.3f} s at cmd_rate_hz)')
+                          f'periods ({2.0 / v[rate]:.3f} s at {rate})')
         if v['heartbeat_hz'] < 1.0:
             warnings.append(f'heartbeat_hz {v["heartbeat_hz"]} below the 1 Hz the document '
                             'asks for: using 1 Hz')
@@ -210,6 +225,15 @@ class M20DriverNode(Node):
         super().__init__('m20_driver', **kwargs)
         v = self._read_parameters()
         errors, warnings = validate(v)
+        self._nav_cmd_type = None
+        if not errors and v['velocity_via'] == 'nav_cmd':
+            try:
+                from drdds.msg import NavCmd
+                self._nav_cmd_type = NavCmd
+            except ImportError:
+                errors.append('velocity_via nav_cmd needs the drdds messages: the robot\'s own '
+                              'drdds, or this repository\'s drdds package built with '
+                              '-DM20_BUILD_DRDDS=ON')
         for text in warnings:
             self.get_logger().warn(text)
         self.invalid = errors
@@ -218,6 +242,7 @@ class M20DriverNode(Node):
         self.status_name = f'{namespace}/driver' if namespace else 'driver'
         self._state_pub = self.create_publisher(DiagnosticStatus, 'state', 10)
         self._diag_pub = self.create_publisher(DiagnosticArray, 'diagnostics', 10)
+        self._nav_cmd_pub = None
         if errors:
             for text in errors:
                 self.get_logger().error(f'invalid parameter: {text}')
@@ -225,7 +250,6 @@ class M20DriverNode(Node):
                                     'not contacted)')
             self.create_timer(1.0, self.publish_invalid)
             return
-        self._control_mode = p.USAGE_REGULAR    # the usage mode the velocity path needs
 
         self._v = v
         self._response_timeout = v['response_timeout_sec']
@@ -249,7 +273,10 @@ class M20DriverNode(Node):
             invert_vy=v['invert_vy'],
             invert_wz=v['invert_wz'],
             follow_direction=v['follow_direction'],
+            velocity_via=v['velocity_via'],
         ))
+        self._nav_cmd = v['velocity_via'] == 'nav_cmd'
+        self._control_mode = self._gate.config.required_mode   # the mode the velocity path needs
         self._estimator = SpeedEstimator()
         self._angles = AngleUnitDetector(v['angle_unit'])
         self._odometry = Odometry2D()
@@ -306,6 +333,8 @@ class M20DriverNode(Node):
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._charge_pub = self.create_publisher(String, 'charge_state', latched)
         self._charge_state = None
+        if self._nav_cmd:
+            self._nav_cmd_pub = self.create_publisher(self._nav_cmd_type, v['nav_cmd_topic'], 10)
 
         # cmd_vel and the velocity timer, the emergency stop and the other services each have
         # their own group: a blocking service never delays the watchdog or the emergency stop
@@ -313,14 +342,14 @@ class M20DriverNode(Node):
         estop = MutuallyExclusiveCallbackGroup()
         services = MutuallyExclusiveCallbackGroup()
         self.create_subscription(Twist, 'cmd_vel', self.on_cmd_vel, 10, callback_group=velocity)
-        self.create_timer(1.0 / v['cmd_rate_hz'], self.send_velocity, callback_group=velocity)
+        rate = v['nav_cmd_rate_hz'] if self._nav_cmd else v['cmd_rate_hz']
+        self.create_timer(1.0 / rate, self.send_velocity, callback_group=velocity)
         self.create_service(Trigger, 'emergency_stop', self.service('emergency_stop',
                             self.emergency_stop), callback_group=estop)
         handlers = {
             'stand_up': self.stand_up,
             'rl_control': self.rl_control,
             'release_emergency_stop': self.release_emergency_stop,
-            'regular_mode': self.regular_mode,
             'control_right': self.control_right,
             'dock': self.command_handler('dock', *COMMANDS['charge_start'][:2], 'charge_start'),
             'undock': self.undock,
@@ -332,6 +361,8 @@ class M20DriverNode(Node):
             handlers[name] = self.motion_handler(name, state)
         for name, gait in GAIT_SERVICES.items():
             handlers[name] = self.gait_handler(name, gait)
+        for name, mode in MODE_SERVICES.items():
+            handlers[name] = self.mode_handler(name, mode)
         for name, (message, items, hold) in COMMANDS.items():
             handlers[name] = self.command_handler(name, message, items, hold)
         for name, handler in handlers.items():
@@ -465,7 +496,8 @@ class M20DriverNode(Node):
         gate.observe_speed(now, motion.linear_x, motion.linear_y, motion.omega_z)
         if gate.driving:
             gate_items = gate.last_axis
-            self._estimator.update(gate.gait_name(), gate_items, (vx, vy, wz))
+            if not self._nav_cmd:                       # nav_cmd sends speeds, no ratios
+                self._estimator.update(gate.gait_name(), gate_items, (vx, vy, wz))
             self._check_sign(now, direction, gate_items, vx)
         else:
             self._sign_since = None
@@ -563,7 +595,10 @@ class M20DriverNode(Node):
         view = self.robot_view()
         with self._axis_lock:
             for message, items in self._gate.tick(now, view):
-                self._link.send(message, items)
+                if message == p.AXIS:
+                    self.send_motion(items)
+                else:
+                    self._link.send(message, items)
         for level, text in self._gate.drain_events():
             # one call site per severity: rclpy refuses a severity change at the same line
             if level == 'error':
@@ -572,6 +607,21 @@ class M20DriverNode(Node):
                 self.get_logger().warn(text)
             else:
                 self.get_logger().info(text)
+
+    def send_motion(self, items: dict):
+        """Send one velocity command: the axis command, or /NAV_CMD in m/s and rad/s."""
+        if not self._nav_cmd:
+            self._link.send(p.AXIS, items)
+            return
+        msg = self._nav_cmd_type()
+        stamp = self.get_clock().now().nanoseconds
+        msg.header.frame_id = 0
+        msg.header.timestamp.sec = stamp // 1000000000
+        msg.header.timestamp.nsec = stamp % 1000000000
+        msg.data.x_vel = float(items.get('X', 0.0))
+        msg.data.y_vel = float(items.get('Y', 0.0))
+        msg.data.yaw_vel = float(items.get('Yaw', 0.0))
+        self._nav_cmd_pub.publish(msg)
 
     def watch_connection(self):
         """Log when reports start and stop; read the sleep settings on every (re)connect."""
@@ -664,7 +714,7 @@ class M20DriverNode(Node):
         now = time.monotonic()
         self._gate.hold('emergency_stop', now)
         with self._axis_lock:
-            self._link.send(p.AXIS, p.axis_items())        # the timer keeps the zero burst going
+            self.send_motion(p.axis_items())               # the timer keeps the zero burst going
             self._gate.record_sent(p.axis_items(), now)
         pending = []
         for i in range(ESTOP_REPEATS):
@@ -802,8 +852,9 @@ class M20DriverNode(Node):
             basic = self.latest_basic()
             if self.motion_state() != p.MOTION_RL_CONTROL:
                 return False, 'gaits switch in RL control only: stand_up first'
-            if basic is None or basic.usage_mode != p.USAGE_REGULAR:
-                return False, 'gaits switch in regular usage mode only'
+            if basic is None or basic.usage_mode != self._control_mode:
+                mode = p.name_of(p.USAGE_MODES, self._control_mode)
+                return False, f'gaits switch in {mode} usage mode only'
             if basic.power_management != 0:
                 return False, 'gaits do not switch in single battery mode'
             return self.call(p.GAIT, p.gait_items(gait), f'{name} sent', seq)
@@ -826,16 +877,26 @@ class M20DriverNode(Node):
         message, items, _ = COMMANDS['charge_stop']
         return self.call(message, items, 'undock: leaving the dock', seq)
 
-    def regular_mode(self, seq: int):
-        """Regular usage mode; lifts a navigation_mode or assist_mode hold once confirmed."""
-        holds = self._gate.hold_seq
-        ok, text = self.call(p.USAGE_MODE, p.usage_mode_items(p.USAGE_REGULAR),
-                             'regular_mode sent', seq)
-        if ok:
-            error = self.lift_holds(seq, holds, NAV_HOLDS)
-            if error is not None:
-                text += f', but {error}'
-        return ok, text
+    def mode_handler(self, name: str, mode: int):
+        """
+        Return the handler of a usage mode service.
+
+        The mode the velocity path needs (axis: regular, nav_cmd: navigation) lifts the holds
+        of the other mode services once confirmed; the others hold before they send.
+        """
+        message, items = p.USAGE_MODE, p.usage_mode_items(mode)
+        if mode != self._control_mode:
+            return self.command_handler(name, message, items, name)
+
+        def handler(seq):
+            holds = self._gate.hold_seq
+            ok, text = self.call(message, items, f'{name} sent', seq)
+            if ok:
+                error = self.lift_holds(seq, holds, self._gate.config.mode_holds)
+                if error is not None:
+                    text += f', but {error}'
+            return ok, text
+        return handler
 
     def control_right(self, seq: int):
         """
@@ -851,7 +912,8 @@ class M20DriverNode(Node):
         if not held:
             basic = self.latest_basic()
             if basic is None or basic.usage_mode != self._control_mode:
-                ok, text = self.regular_mode(seq)
+                service = self._gate.config.mode_service
+                ok, text = self.mode_handler(service, self._control_mode)(seq)
                 if not ok:
                     return False, text
                 reached = self.wait_until(lambda: self.control()[0]
@@ -1089,6 +1151,7 @@ class M20DriverNode(Node):
             'errors': str(len(errors)),
             'cmd_axis': ' '.join(f'{axis.get(k, 0.0):.2f}' for k in ('X', 'Y', 'Yaw')),
             'heartbeat': 'paused' if self._link.heartbeats_paused else 'running',
+            'velocity_via': self._v['velocity_via'],
         }
         if self._axis_refusal is not None:
             response, stamp = self._axis_refusal
@@ -1322,7 +1385,7 @@ class M20DriverNode(Node):
         if is_motion(self._gate.last_axis):
             with self._axis_lock:
                 for _ in range(SHUTDOWN_ZEROS):
-                    self._link.send(p.AXIS, p.axis_items())
+                    self.send_motion(p.axis_items())
                     time.sleep(0.02)
                 self._gate.record_sent(p.axis_items(), time.monotonic())
 

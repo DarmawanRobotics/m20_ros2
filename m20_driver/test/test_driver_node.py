@@ -917,3 +917,81 @@ def test_signal_sends_zeros_and_exits_within_2_s(sig):
         if process.poll() is None:
             process.kill()
         server.close()
+
+
+# ---------------------------------------------------------------- velocity_via nav_cmd
+
+
+def nav_cmd_rig(ros, robot=None, **kwargs):
+    """Return a nav_cmd rig and the list of NavCmd messages it publishes."""
+    drdds = pytest.importorskip('drdds.msg')
+    topic = f'/nav_cmd_{os.getpid()}_{next(RIGS)}'
+    rig = start(ros, robot, velocity_via='nav_cmd', nav_cmd_topic=topic, **kwargs)
+    got = []
+    rig.listener.create_subscription(drdds.NavCmd, topic, got.append, 10)
+    return rig, got
+
+
+def test_nav_cmd_publishes_velocities_in_navigation_mode(ros):
+    """velocity_via nav_cmd: cmd_vel in m/s on /NAV_CMD at 10 Hz, zeros after, no axis."""
+    robot = FakeM20(motion_state=RL)
+    robot.usage_mode = p.USAGE_NAVIGATION
+    rig, got = nav_cmd_rig(ros, robot)
+    assert wait_for(lambda: rig.state(connected='true', usage_mode='navigation'))
+    assert wait_for(lambda: driver_status(rig, control='held'))
+    rig.stream(twist(), 0.3)
+    begin = time.monotonic()
+    rig.stream(twist(0.3, -0.1, 0.4), 2.0)
+    moving = [m for m in got if m.data.x_vel != 0.0]
+    assert moving, 'no NavCmd'
+    last = moving[-1]
+    assert last.data.x_vel == pytest.approx(0.3) and last.data.y_vel == pytest.approx(-0.1)
+    assert last.data.yaw_vel == pytest.approx(0.4) and last.header.timestamp.sec > 0
+    assert 15 <= len(moving) <= 25, len(moving)                    # about 10 Hz for 2 s
+    assert [i for i in robot.since(begin, p.AXIS)] == []           # no axis command at all
+    time.sleep(1.5)
+    assert got[-1].data.x_vel == 0.0                               # the stop burst
+    count = len(got)
+    time.sleep(0.5)
+    assert len(got) == count                                       # then silence
+
+
+def test_nav_cmd_regular_mode_is_a_takeover_and_control_right_asks_navigation(ros):
+    """With nav_cmd the needed mode is navigation: regular latches, control_right fixes it."""
+    robot = FakeM20(motion_state=RL)
+    robot.usage_mode = p.USAGE_NAVIGATION
+    robot.errors = []
+    rig, got = nav_cmd_rig(ros, robot)
+    assert wait_for(lambda: driver_status(rig, control='held'))
+    robot.usage_mode = p.USAGE_REGULAR
+    assert wait_for(lambda: driver_status(rig, control='not held'))
+    assert wait_for(lambda: rig.state(velocity='takeover (regular mode): hand back in the '
+                                      'app/remote or call navigation_mode'))
+    begin = time.monotonic()
+    response = rig.call('control_right')
+    assert response.success, response.message
+    assert [items['Mode'] for items in robot.since(begin, p.USAGE_MODE)] == [p.USAGE_NAVIGATION]
+    response = rig.call('regular_mode')                            # leaves navigation: a hold
+    assert response.success
+    assert 'regular_mode' in rig.node._gate.holds
+    assert rig.call('navigation_mode').success
+    assert 'regular_mode' not in rig.node._gate.holds
+
+
+def test_nav_cmd_without_drdds_does_not_start(ros):
+    """velocity_via nav_cmd where no drdds is installed: invalid, the robot is not contacted."""
+    try:
+        import drdds.msg  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        pytest.skip('drdds is installed here')
+    rig = start(ros, velocity_via='nav_cmd')
+    assert rig.node.invalid and any('drdds' in text for text in rig.node.invalid)
+    assert rig.server.heartbeats == 0
+
+
+def test_velocity_via_is_checked(ros):
+    """An unknown velocity_via stops the driver."""
+    rig = start(ros, velocity_via='protocol')
+    assert rig.node.invalid and rig.server.heartbeats == 0

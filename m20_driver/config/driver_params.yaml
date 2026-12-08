@@ -17,6 +17,13 @@
     # of the gait's full scale. They only work in regular usage mode and move the robot in
     # RL control (stand_up gets it there). Sent while driving, then zeros for stop_burst_sec,
     # then nothing, even while zero Twists keep arriving.
+    velocity_via: axis                # axis: the axis command above (regular usage mode);
+                                      # nav_cmd: the robot's /NAV_CMD (drdds/msg/NavCmd, m/s and
+                                      # rad/s, navigation usage mode; needs drdds, the robot's
+                                      # or this repository's built with -DM20_BUILD_DRDDS=ON).
+                                      # The gate is the same; regular and navigation swap roles.
+    nav_cmd_topic: /NAV_CMD
+    nav_cmd_rate_hz: 10.0             # the guide: /NAV_CMD at a fixed 10 Hz
     cmd_rate_hz: 20.0                 # the document's rate (the official client: 12.5)
     cmd_timeout_sec: 0.5              # cmd_vel older than this is stale (>= 2 command periods)
     # cmd_timeout: 0.5                # the Dharma driver contract's names for cmd_timeout_sec

@@ -19,6 +19,11 @@ that is actually sent.
 
 After any of these, motion is sent again only once cmd_vel has been zero or absent at least
 once: a stale stream never drives off.
+
+velocity_via nav_cmd (the robot's /NAV_CMD topic, m/s and rad/s) works the same way with
+navigation usage mode in place of regular mode: the gate's commands then carry the velocities
+themselves (rounded to 0.01) instead of the full-scale ratios, and the regular_mode and
+assist_mode services hold.
 """
 
 from dataclasses import dataclass, field
@@ -43,6 +48,14 @@ OVERSPEED_MARGIN = 0.1
 OVERSPEED_SEC = 0.5                      # ... for this long while driving: disarm
 WARN_EVERY_SEC = 5.0
 NAV_HOLDS = ('navigation_mode', 'assist_mode')
+VELOCITY_PATHS = ('axis', 'nav_cmd')
+# per velocity path: the usage mode it needs, the one auto_regular_mode switches from, and the
+# services that leave the needed mode (they hold)
+PATH_MODES = {
+    'axis': (p.USAGE_REGULAR, p.USAGE_NAVIGATION, NAV_HOLDS),
+    'nav_cmd': (p.USAGE_NAVIGATION, p.USAGE_REGULAR, ('regular_mode', 'assist_mode')),
+}
+MODE_SERVICES = {p.USAGE_REGULAR: 'regular_mode', p.USAGE_NAVIGATION: 'navigation_mode'}
 E006 = 0xE006
 
 
@@ -65,6 +78,22 @@ class VelocityConfig:
     invert_vy: bool = False
     invert_wz: bool = False
     follow_direction: bool = True
+    velocity_via: str = 'axis'      # axis: the protocol's axis command; nav_cmd: /NAV_CMD
+
+    @property
+    def required_mode(self) -> int:
+        """Return the usage mode the velocity path needs."""
+        return PATH_MODES[self.velocity_via][0]
+
+    @property
+    def mode_holds(self) -> Tuple[str, ...]:
+        """Return the holds of the services that leave the needed usage mode."""
+        return PATH_MODES[self.velocity_via][2]
+
+    @property
+    def mode_service(self) -> str:
+        """Return the service that asks for the needed usage mode."""
+        return MODE_SERVICES[self.required_mode]
 
     @property
     def silence_sec(self) -> float:
@@ -94,6 +123,11 @@ def ratio(value: float, full_scale: float) -> float:
     if full_scale <= 0.0 or not math.isfinite(full_scale):
         return 0.0
     return p.rounded(value / full_scale)
+
+
+def speed(value: float) -> float:
+    """Return a /NAV_CMD velocity: rounded to 0.01 like the axis values (0.002 is no motion)."""
+    return round(float(value), p.AXIS_DECIMALS) + 0.0 if math.isfinite(value) else 0.0
 
 
 def is_motion(items: dict) -> bool:
@@ -129,7 +163,7 @@ class VelocityGate:
         self._yield_e006 = False
         self._episode: Optional[_Episode] = None
         self._view = RobotView()
-        self._regular_seen = False
+        self._regular_seen = False                     # the needed usage mode was reported
         self._latched = False
         self._sent_motion = False
         self._driving = False
@@ -291,13 +325,13 @@ class VelocityGate:
     def status(self) -> Tuple[str, bool]:
         """Return (velocity state for the state topic, True when it deserves a WARN)."""
         with self._lock:
-            other_holds = sorted(self._holds - set(NAV_HOLDS))
+            other_holds = sorted(self._holds - set(self.config.mode_holds))
             if other_holds:
                 return 'hold:' + '+'.join(other_holds), True
             if self._latched:
                 mode = p.name_of(p.USAGE_MODES, self._view.usage_mode)
                 return (f'takeover ({mode} mode): hand back in the app/remote or call '
-                        'regular_mode'), True
+                        f'{self.config.mode_service}'), True
             if self._holds:
                 return 'hold:' + '+'.join(sorted(self._holds)), True
             if self._yield_e006:
@@ -375,7 +409,7 @@ class VelocityGate:
 
     def _start_episode(self):
         v, c = self._view, self.config
-        request = (c.auto_regular_mode and v.usage_mode == p.USAGE_NAVIGATION
+        request = (c.auto_regular_mode and v.usage_mode == PATH_MODES[c.velocity_via][1]
                    and not self._regular_seen and not self._latched and not self._holds
                    and v.charge not in p.CHARGING_STATES)
         self._episode = _Episode(request_modes=request)
@@ -394,21 +428,24 @@ class VelocityGate:
     def _update_view(self, view: RobotView, now: float):
         self._view = view
         mode = view.usage_mode
-        if mode == p.USAGE_REGULAR:
+        needed = self.config.required_mode
+        name = p.name_of(p.USAGE_MODES, needed)
+        if mode == needed:
             if self._latched:
                 self._latched = False
                 self._armed = False
                 self._events.append((
-                    'info', 'regular mode reported again: takeover cleared; cmd_vel drives after '
+                    'info', f'{name} mode reported again: takeover cleared; cmd_vel drives after '
                     'it was zero or absent once'))
             self._regular_seen = True
         elif mode is not None and self._regular_seen and not self._latched:
             self._latched = True
             self._armed = False
             self._events.append((
-                'warn', f'the robot left regular mode ({p.name_of(p.USAGE_MODES, mode)} mode): '
-                'takeover latched, no axis commands or mode requests until it reports regular '
-                'mode again (hand back in the app/remote or call regular_mode)'))
+                'warn', f'the robot left {name} mode ({p.name_of(p.USAGE_MODES, mode)} mode): '
+                f'takeover latched, no velocity commands or mode requests until it reports '
+                f'{name} mode again (hand back in the app/remote or call '
+                f'{self.config.mode_service})'))
 
     def _blocked(self) -> Optional[str]:
         """Return why nothing may be driven now, None when the robot may be driven."""
@@ -432,19 +469,20 @@ class VelocityGate:
         return None
 
     def _mode_allows_driving(self, now: float, out: list) -> bool:
-        """Return True in regular mode; at the start of an episode ask for it once (3 tries)."""
+        """Return True in the needed mode; at an episode's start ask for it once (3 tries)."""
         mode = self._view.usage_mode
-        if mode == p.USAGE_REGULAR:
+        needed = self.config.required_mode
+        if mode == needed:
             return True
         episode = self._episode
         if episode is None:
             return False
-        if episode.request_modes and mode == p.USAGE_NAVIGATION:
+        if episode.request_modes and mode == PATH_MODES[self.config.velocity_via][1]:
             window = (episode.first_attempt is None
                       or now - episode.first_attempt <= MODE_WINDOW_SEC)
             if window and episode.attempts < MODE_ATTEMPTS:
                 if episode.last_attempt is None or now - episode.last_attempt >= MODE_RETRY_SEC:
-                    out.append((p.USAGE_MODE, p.usage_mode_items(p.USAGE_REGULAR)))
+                    out.append((p.USAGE_MODE, p.usage_mode_items(needed)))
                     episode.attempts += 1
                     episode.last_attempt = now
                     if episode.first_attempt is None:
@@ -456,8 +494,11 @@ class VelocityGate:
             episode.warned_mode = True
             name = p.name_of(p.USAGE_MODES, mode)
             reason = (f'it did not switch after {episode.attempts} requests'
-                      if episode.request_modes else 'axis commands need regular mode')
-            self._events.append(('warn', f'usage mode {name}: {reason}; call regular_mode'))
+                      if episode.request_modes else
+                      ('axis commands need regular mode' if self.config.velocity_via == 'axis'
+                       else '/NAV_CMD needs navigation mode'))
+            self._events.append(('warn', f'usage mode {name}: {reason}; call '
+                                 f'{self.config.mode_service}'))
         return False
 
     def _gait_name(self) -> Optional[str]:
@@ -477,12 +518,12 @@ class VelocityGate:
         vx, vy, wz = cmd
         if c.follow_direction and self._view.direction == 1:
             vx, vy = -vx, -vy           # 1.3.1.1 [2]: forward is then the hard e-stop side
+        vy = -vy if c.invert_vy else vy
+        wz = -wz if c.invert_wz else wz
+        if c.velocity_via == 'nav_cmd':             # m/s and rad/s, already clamped to max_*
+            return dict(p.axis_items(), X=speed(vx), Y=speed(vy), Yaw=speed(wz))
         fx, fy, fw = self._scale()
-        return p.axis_items(
-            x=ratio(vx, fx),
-            y=ratio(-vy if c.invert_vy else vy, fy),
-            yaw=ratio(-wz if c.invert_wz else wz, fw),
-        )
+        return p.axis_items(x=ratio(vx, fx), y=ratio(vy, fy), yaw=ratio(wz, fw))
 
     def _warn_every(self, key: str, now: float, text: str):
         last = self._warned_at.get(key)

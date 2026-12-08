@@ -5,6 +5,37 @@ versions follow [SemVer](https://semver.org).
 
 ## [Unreleased]
 
+### Dharma driver contract v1
+- `m20_driver`: diagnostics status `<ns>/driver` (was `m20_driver`) starts with the contract's
+  keys `connected`, `control`, `mode`, `faults`, `model`, `firmware`; ERROR without reports or
+  with a robot fault (robot errors were WARN), WARN while control is not held; published also
+  when the parameters are invalid. The `state` topic is unchanged.
+- `m20_driver`: `control_right` service: the usage mode the velocity path needs (the M20 has
+  no control lease), lifting the mode holds like `regular_mode`; succeeds once control is held.
+- `m20_driver`: `odom` at a fixed `odom_rate_hz` (20 Hz; was one per motion report, 10 Hz): the
+  dead-reckoned pose of the last report carried on by its twist (at most 0.2 s); none without
+  reports.
+- `m20_driver`: `imu_source` (default `topic`): `imu` republishes the robot's own `/IMU`
+  (200 Hz) in `imu_frame` and appears with its first message; `protocol` is the previous 10 Hz
+  IMU of the motion report, `none` publishes none.
+- `m20_driver`: `charge_state` (`std_msgs/String`, transient local: `idle`, `docking`,
+  `charging`, `undocking`, `error`); `dock` (= `charge_start`) and `undock` (`charge_cancel`
+  while going to the dock, else `charge_stop`); the old names stay. `battery` is CHARGING while
+  the dock charges, NOT_CHARGING on the dock without current.
+- `m20_driver`: the contract's parameter names `cmd_timeout` and `control_frequency` win over
+  `cmd_timeout_sec` and `cmd_rate_hz` when set. `state_timeout_sec` defaults to 1.0 s (was 1.5).
+- `m20_driver`: SIGTERM stops the driver like SIGINT (also SIGINT when a shell started it
+  ignoring SIGINT); shutdown aborts waiting services, sends the zeros first and exits within
+  2 s (it waited for blocked services before).
+- `m20_driver`: optional `velocity_via: nav_cmd` (default `axis`, unchanged): `cmd_vel` on the
+  robot's `/NAV_CMD` (`drdds/msg/NavCmd`, m/s and rad/s) at 10 Hz in navigation usage mode,
+  through the same velocity gate with regular and navigation mode swapped.
+- `drdds`: the robot's `NavCmd` message from the M20 guide, built only with
+  `-DM20_BUILD_DRDDS=ON`.
+- README: Dharma section (config folder, launch, robot menu) and the contract v1 table. The
+  smoke test publishes `/IMU` and checks `charge_state`, `control_right`, `dock`, `undock`;
+  CI runs the `nav_cmd` tests with `drdds` built.
+
 ### Fixed (final review)
 - `m20_driver`: the zero burst after a hold (`navigation_mode`, `assist_mode`, `charge_start`,
   `sleep`, `sit_down`, ...), an overspeed stop or E006 starts at the next velocity period; before,

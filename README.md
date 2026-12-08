@@ -13,8 +13,8 @@ launch for both.**
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
 [Packages](#packages) · [Network](#network) · [Quick start](#quick-start) ·
-[Interface](#interface) · [Usage](#usage) · [Verify on the real robot](#verify-on-the-real-robot) ·
-[Safety](#safety) · [Develop](#develop)
+[Interface](#interface) · [Usage](#usage) · [Dharma](#dharma) ·
+[Verify on the real robot](#verify-on-the-real-robot) · [Safety](#safety) · [Develop](#develop)
 
 </div>
 
@@ -36,6 +36,7 @@ own ROS 2 topics (custom `drdds` types, on its hosts only) are not needed.
 | [`m20_driver`](m20_driver/README.md) | the protocol driver: `cmd_vel` through a velocity gate (holds, takeover latch, E006, watchdog) → axis commands in regular mode; reports → `odom`, `imu`, `joint_states`, `battery`, `gps/fix`, `state`, `diagnostics`; every robot command as a `std_srvs/Trigger` service that succeeds only when the robot confirmed it; a simulated robot for trying it without one |
 | [`m20_description`](m20_description/README.md) | URDF: Deep Robotics' model with its meshes (BSD-3-Clause), front/rear camera and LiDAR frames, `imu_link` |
 | [`m20_bringup`](m20_bringup/README.md) | one launch for the driver and the URDF, RViz on request |
+| [`drdds`](drdds/README.md) | the robot's `NavCmd` message for the optional `velocity_via: nav_cmd`; builds nothing unless `-DM20_BUILD_DRDDS=ON` |
 
 ## Network
 
@@ -94,13 +95,14 @@ Everything under `/m20` (launch argument `namespace`).
 | | Name | Type | |
 |---|---|---|---|
 | sub | `cmd_vel` | `geometry_msgs/Twist` | REP-103 in `base_link`; sent only while armed and moving, then zeros for 0.5 s, then nothing (also while zero Twists keep coming); held by services, a takeover or E006 ([velocity gate](m20_driver/README.md#velocity)) |
-| pub | `odom` | `nav_msgs/Odometry` | `odom` → `base_link`, dead-reckoned from the reported velocities and heading; no TF unless `publish_tf` |
-| pub | `imu` | `sensor_msgs/Imu` | attitude once the angle unit is known, rates (and acceleration on newer firmware), frame `imu_link` |
+| pub | `odom` | `nav_msgs/Odometry` | `odom` → `base_link` at 20 Hz, dead-reckoned from the reported velocities and heading (reports at 10 Hz, carried on by the last twist in between); covariances set; no TF unless `publish_tf` |
+| pub | `imu` | `sensor_msgs/Imu` | the robot's own `/IMU` (200 Hz) republished in `imu_link`, appearing with its first message; `imu_source: protocol`: attitude and rates of the motion report (10 Hz) |
 | pub | `joint_states` | `sensor_msgs/JointState` | 12 leg angles and 4 wheels, named as in the URDF |
-| pub | `battery` | `sensor_msgs/BatteryState` | both batteries, `percentage` 0–1 |
+| pub | `battery` | `sensor_msgs/BatteryState` | both batteries, `percentage` 0–1, `present`, CHARGING while on the charging dock |
+| pub | `charge_state` | `std_msgs/String` | latched: `idle`, `docking`, `charging`, `undocking`, `error` |
 | pub | `gps/fix` | `sensor_msgs/NavSatFix` | the robot's GPS |
 | pub | `state` | `diagnostic_msgs/DiagnosticStatus` | connected, motion state, `velocity` (driving, idle, hold, disarmed, takeover, axis_owner_other), gait, usage mode, charge, e-stop, sleep, battery ... as key/values |
-| pub | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | driver and link, robot errors (the document's error table), temperatures, power |
+| pub | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | `m20/driver` (the driver contract's keys, driver and link), robot errors (the document's error table), temperatures, power |
 
 **Services** (`std_srvs/Trigger`): success only when the robot confirmed the command (its call
 status response, and for motion states the reported state); no answer is `unconfirmed`, a refusal
@@ -112,6 +114,8 @@ fails with the robot's error code.
 | stop | `emergency_stop` (soft, confirmed or an ERROR), `release_emergency_stop` (from the SDK, not in V1.3.0) |
 | gaits | `gait_basic`, `gait_stair` (standard), `gait_flat_agile`, `gait_stair_agile` (agile); in RL control and regular mode |
 | usage modes | `regular_mode`, `navigation_mode`, `assist_mode` |
+| control | `control_right` (the usage mode the velocity path needs; ends a takeover like `regular_mode`) |
+| docking | `dock` (= `charge_start`), `undock` (`charge_cancel` while going to the dock, else `charge_stop`) |
 | other | `lights_on`, `lights_off`, `charge_start`, `charge_stop`, `charge_cancel` (from the SDK), `sleep`, `wake`, `sync_time` |
 
 ## Usage
@@ -138,14 +142,62 @@ Your own settings go into a copy of
 [driver_params.yaml](m20_driver/config/driver_params.yaml):
 `ros2 launch m20_bringup bringup.launch.py driver_params:=$HOME/m20_params.yaml`.
 
+## Dharma
+
+m20_ros2 is the Lynx M20's driver for the [Dharma](https://github.com/DarmawanRobotics/Dharma)
+stack and meets its driver contract v1 (`docs/guide/Driver-Contract.md` in Dharma). The
+robot's config folder is
+[`dharma_robots/m20`](https://github.com/DarmawanRobotics/dharma_robots/tree/main/m20):
+namespace `m20`, the footprint from the hardware guide and the driver's clamp as limits (the
+braking values still to measure), the LiDAR `/LIDAR/POINTS`, the IMU `/m20/imu` (the robot's
+`/IMU` republished) and the driver's `odom` as odometry (`method: external`, `mode: topic`:
+Dharma's localization owns `odom → base_link`, so the driver keeps `publish_tf: false`).
+
+```bash
+# this workspace (the vendor workspace) first, then Dharma's
+VENDOR_SETUP=$HOME/ros2_ws/install/setup.bash
+source $VENDOR_SETUP && source ~/dharma/install/setup.bash
+ros2 launch dharma_bringup robot.launch.py config:=$HOME/dharma_robots/m20 robot_driver:=m20_bringup
+```
+
+`robot_driver:=m20_bringup` starts this bringup with `namespace:=m20`; leave it out when the
+bringup runs as its own service. At boot, `~/dharma/scripts/setup.sh install service` with
+`DHARMA_ROBOT_CONFIG=$HOME/dharma_robots/m20` and `VENDOR_SETUP` as above. DharmaController's
+robot menu is `commands.robot_commands` of `bridge_node` in the folder's `stack.yaml`: the
+Trigger services below that the app may call (`stand_up`, `sit_down`, `emergency_stop`,
+`release_emergency_stop`, `control_right`, the gaits, the lights, `dock`, `undock`). Check the
+running driver from Dharma with `python3 scripts/check_driver.py --namespace m20`.
+
+| Contract v1 | m20_ros2 |
+|---|---|
+| `cmd_vel` | clamped to `max_vx`, `max_vy`, `max_wz`; `cmd_timeout` (= `cmd_timeout_sec`, 0.5 s) then zeros; ignored while held or not armed ([velocity gate](m20_driver/README.md#velocity)) |
+| `odom` | 20 Hz (`odom_rate_hz`), `odom` / `base_link`, covariances set, no TF by default |
+| `imu` | the robot's `/IMU`, 200 Hz, `imu_link` (`imu_source`) |
+| `battery` | `percentage` 0..1, `voltage`, `present`, `power_supply_status` (CHARGING on the dock); 2 Hz |
+| `joint_states` | the 16 URDF joints |
+| `diagnostics` | 1 Hz, status `m20/driver` with `connected`, `control`, `mode`, `faults`, `model`, `firmware`; ERROR without reports or with a robot fault, WARN while control is not held |
+| `charge_state` | latched, from the basic status `Charge` |
+| `stand_up`, `sit_down`, `emergency_stop` | confirmed by the robot (reply and reported state) |
+| `control_right` | the usage mode the velocity path needs; the M20 has no control lease |
+| `dock`, `undock` | `charge_start`; `charge_cancel` / `charge_stop` |
+| start without the robot | heartbeats go on, diagnostics `connected: false`, services refuse |
+| link lost (1 s) | `state_timeout_sec` 1.0: disarmed, zeros, diagnostics ERROR, reports resume by themselves |
+| shutdown | SIGINT or SIGTERM: zeros after motion, waiting services aborted, exit within 2 s |
+| parameters | `robot_ip`, `cmd_timeout`, `control_frequency`, `odom_frame`, `base_frame`, `publish_tf`, `max_vx`, `max_vy`, `max_wz` (the older `cmd_timeout_sec` and `cmd_rate_hz` stay) |
+
+The velocity path stays the axis command in regular mode (`velocity_via: axis`); the robot's
+`/NAV_CMD` in navigation mode is optional (`velocity_via: nav_cmd`, needs `drdds`,
+[driver README](m20_driver/README.md#velocity-via-nav_cmd)).
+
 ## Verify on the real robot
 
 The protocol document leaves some things open; the driver takes the safe or the documented
 choice and these steps settle them. On a new robot, in an open area, with someone at the
 remote and the hard emergency stop:
 
-1. **Reports:** `ros2 topic hz /m20/odom` shows ~10 Hz and `/m20/state` says `connected: true`
-   with the real motion state and gait.
+1. **Reports:** `ros2 topic hz /m20/odom` shows ~20 Hz, `ros2 topic hz /m20/imu` ~200 Hz (the
+   robot's `/IMU` is visible on this computer; else set `imu_source: protocol`), and
+   `/m20/state` says `connected: true` with the real motion state and gait.
 2. **Angle unit:** drive a turn faster than 0.3 rad/s: `state.angle_unit` becomes `rad (auto)` or
    `deg (auto)` (the document says rad, the official client degrees). Turn 90° by remote: the yaw
    of `/m20/imu` changes by about 1.57 rad. Then set `angle_unit` to that unit.
@@ -192,6 +244,12 @@ remote and the hard emergency stop:
 14. **Lost controller:** stop the driver while it streams: three zeros go out. Its heartbeat also
     pauses when the driver hangs: check what the robot does then (the SDK knows error 0x8309,
     controller heartbeat timeout).
+15. **Dharma contract:** with the Dharma stack stopped, `python3 scripts/check_driver.py
+    --namespace m20` in Dharma passes; `control_right` after a takeover in the app answers
+    `control held`; `dock` near the dock makes `charge_state` go `docking`, then `charging`.
+16. **`velocity_via: nav_cmd`** (optional): the robot's `planner` service disabled, navigation
+    mode: `x: 0.2` moves it forward at about 0.2 m/s, `y` left, `angular.z` left; check whether
+    Direction=Back also turns `/NAV_CMD` (the driver negates X and Y with `follow_direction`).
 
 ## Safety
 
@@ -219,7 +277,7 @@ remote and the hard emergency stop:
 - `sit_down`, `idle` and `damping` are refused while the robot walks; `idle` and `damping` only
   from a sitting state. `stand_up` is refused on a hard emergency stop or while charging.
 - Invalid parameters stop the driver before it contacts the robot.
-- `charge_start` makes the robot dock by itself.
+- `charge_start` (`dock`) makes the robot dock by itself.
 
 ## Develop
 

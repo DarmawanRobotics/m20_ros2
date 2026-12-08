@@ -32,13 +32,24 @@ ros2 launch m20_bringup bringup.launch.py robot_ip:=127.0.0.1
 | | Name | Type | |
 |---|---|---|---|
 | sub | `cmd_vel` | `geometry_msgs/Twist` | `base_link`, REP-103: `linear.x` forward, `linear.y` left, `angular.z` counter-clockwise; goes through the [velocity gate](#velocity) |
-| pub | `odom` | `nav_msgs/Odometry` | dead reckoning: `LinearX`/`LinearY` of the motion report (10 Hz) turned by the heading (the reported `Yaw` once its unit is known, the integrated `OmegaZ` before); twist in `base_link`; **no TF** unless `publish_tf` |
-| pub | `imu` | `sensor_msgs/Imu` | `Roll`/`Pitch`/`Yaw` as a quaternion once the angle unit is known (`orientation_covariance[0] = -1` before), `OmegaZ` (and `OmegaX`/`OmegaY`, `AccX`/`AccY`/`AccZ` when the firmware sends them), frame `imu_link` |
+| pub | `odom` | `nav_msgs/Odometry` | at `odom_rate_hz` (20 Hz) while reports arrive: dead reckoning of `LinearX`/`LinearY` of the motion report (10 Hz) turned by the heading (the reported `Yaw` once its unit is known, the integrated `OmegaZ` before), carried on between reports by the last twist (at most 0.2 s); twist in `base_link`; covariances set; **no TF** unless `publish_tf` |
+| pub | `imu` | `sensor_msgs/Imu` | `imu_source: topic` (default): the robot's own `/IMU` (200 Hz) republished in `imu_frame`, the topic appears with its first message. `protocol`: `Roll`/`Pitch`/`Yaw` of the motion report (10 Hz) as a quaternion once the angle unit is known (`orientation_covariance[0] = -1` before), `OmegaZ` (and `OmegaX`/`OmegaY`, `AccX`/`AccY`/`AccZ` when the firmware sends them). `none`: no `imu` |
 | pub | `joint_states` | `sensor_msgs/JointState` | `fl_hipx_joint` ... `hr_wheel_joint` (the official model's names): 12 leg angles (velocity NaN: not reported); the 4 wheels as speed, their angle integrated from it |
-| pub | `battery` | `sensor_msgs/BatteryState` | both batteries: mean `percentage` (0–1) and voltage, hottest temperature, charging |
+| pub | `battery` | `sensor_msgs/BatteryState` | both batteries: mean `percentage` (0–1) and voltage, hottest temperature, `present`; `power_supply_status` CHARGING while a battery or the dock charges, NOT_CHARGING on the dock without current |
+| pub | `charge_state` | `std_msgs/String` | transient local, on change: `idle`, `docking`, `charging`, `undocking`, `error` (basic status `Charge` 0, 1, 2, 3; 4, 5 on the dock without current, 0x1000) |
 | pub | `gps/fix` | `sensor_msgs/NavSatFix` | the GPS group of the device report; covariance from HDOP/VDOP; altitude reference (MSL or ellipsoid) not documented |
 | pub | `state` | `diagnostic_msgs/DiagnosticStatus` | readable state as key/values (below), 2 Hz |
-| pub | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | `m20_driver` (state, link counters, speed estimates per gait), `m20 errors`, `m20 temperatures`, `m20 power`, 1 Hz |
+| pub | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | `<ns>/driver` (the driver contract's keys, then the state, link counters, speed estimates per gait), `m20 errors`, `m20 temperatures`, `m20 power`, 1 Hz |
+| pub | `/NAV_CMD` | `drdds/msg/NavCmd` | only with `velocity_via: nav_cmd` ([below](#velocity-via-nav_cmd)) |
+
+`<ns>/driver` (e.g. `m20/driver`) starts with the keys of the Dharma driver contract:
+`connected`, `control` (`held` while the robot reports the usage mode the velocity path needs
+and nobody took it over; `not held` otherwise, `control_detail` says why), `mode` (usage mode
+and motion state, e.g. `regular mode, rl_control`), `faults` (the robot's errors, empty when
+none), `model` (`Lynx M20`, `Lynx M20 Pro` from `Version`), `firmware` (not in the protocol:
+`unknown`). Level ERROR without reports, with a robot error or on an emergency stop, WARN while
+control is not held (and for the reasons of `state`). It is also published, ERROR, when the
+parameters are invalid.
 
 `state` keys: `connected`, `age_sec`, `motion_state`, `velocity` (below), `angle_unit`,
 `errors`, `cmd_axis` (the last X Y Yaw sent), `heartbeat` (`running` / `paused`),
@@ -71,8 +82,11 @@ answered with another message ID still reaches the request of its kind.
 | `release_emergency_stop` | 2/22 MotionParam −2 (from the SDK, not in V1.3.0) | the robot leaves the soft emergency stop | the `cmd_vel` hold stays until `stand_up` or `rl_control` |
 | `gait_basic`, `gait_stair` | 2/23 `0x1001`, `0x1003` | reply | Standard Motion Mode; only in RL control, regular mode and with both batteries (the SDK's rule) |
 | `gait_flat_agile`, `gait_stair_agile` | 2/23 `0x3002`, `0x3003` | reply | Agile Motion Mode (the document: better speed response, suits autonomy); same conditions |
-| `regular_mode` | 1101/5 Mode 0 | reply | lifts a `navigation_mode` / `assist_mode` hold; a takeover ends when the robot reports regular mode |
+| `regular_mode` | 1101/5 Mode 0 | reply | lifts a `navigation_mode` / `assist_mode` hold; a takeover ends when the robot reports regular mode (`nav_cmd`: swapped with `navigation_mode`) |
 | `navigation_mode`, `assist_mode` | 1101/5 Mode 1, 2 | reply | hold, and a takeover once the robot reports the mode |
+| `control_right` | the usage mode the velocity path needs (regular; navigation with `nav_cmd`) unless control is held | control held (the mode reported within 3 s, no takeover, no E006) | the driver contract's "take control": the M20 has no control lease, so this is `regular_mode` with a confirmation |
+| `dock` | 2/24 Charge 1 | reply | the contract's name of `charge_start` (same hold) |
+| `undock` | 2/24 Charge 3 while going to the dock, else Charge 0 | reply | the contract's name of `charge_cancel` / `charge_stop` |
 | `lights_on`, `lights_off` | 1101/2 Front and Back 1 / 0 | reply | |
 | `charge_start` | 2/24 Charge 1 | reply | hold; the robot docks by itself |
 | `charge_stop` | 2/24 Charge 0 | reply | the SDK: end or leave charging, valid while charging or on the dock (states 2 and 5) |
@@ -140,8 +154,30 @@ divided by the sent ratio. Set those values in your copy of the parameters.
 
 cmd_vel, the velocity timer, `emergency_stop` and the other services run in separate callback
 groups on five executor threads: a service waiting for the robot never delays the watchdog or
-the emergency stop. On shutdown the driver sends three zeros when the last axis command it sent
-was motion, however long ago (a blocked service can stop the timer for seconds first).
+the emergency stop. On shutdown (SIGINT or SIGTERM) the driver stops the velocity timer, aborts
+the services waiting for the robot, sends three zeros when the last command it sent was motion
+(however long ago), gives running callbacks 1 s and exits within 2 s. The M20 has no control
+lease to release; the heartbeat stops with the link.
+
+### Velocity via nav_cmd
+
+`velocity_via: nav_cmd` (default `axis`) sends `cmd_vel` on the robot's `/NAV_CMD`
+(`drdds/msg/NavCmd`: `x_vel`, `y_vel` m/s, `yaw_vel` rad/s; the Software Development Guide
+V1.3.1-0, 2.3.1) instead of the axis command: real units, no full scale to calibrate. The guide's
+rules: it acts only in **navigation usage mode**, at a fixed 10 Hz (`nav_cmd_rate_hz`), with the
+robot's built-in `planner` service disabled, and not during auto-charge (`charge_manager`).
+
+The velocity gate is the same, with regular and navigation mode swapping roles: navigation is
+the needed mode (`auto_regular_mode` asks for it at an episode's start when the robot was in
+regular mode since boot), leaving it latches a takeover, `regular_mode` and `assist_mode` hold,
+`navigation_mode` and `control_right` lift. Values are clamped to `max_*` and rounded to
+0.01; `follow_direction`, `invert_vy` and `invert_wz` apply as for the axis command. Gaits switch
+in navigation mode. The overspeed guard stays; there are no speed estimates.
+
+The `drdds` messages come from the robot's own `drdds` or from this repository's
+[`drdds`](../drdds/README.md) package, which builds only with
+`colcon build --cmake-args -DM20_BUILD_DRDDS=ON` (default off: CI and computers without
+`/NAV_CMD` build no messages). Without them `nav_cmd` is an invalid parameter.
 
 ## Reports
 
@@ -188,6 +224,8 @@ a full scale and `sleep_minutes` outside [5, 30] only warn.
 | `local_ip`, `local_port` | `0.0.0.0`, `0` | this end (any free port: the robot answers the heartbeat sender) |
 | `heartbeat_hz` | 5.0 | the document: at least 1 Hz |
 | `cmd_rate_hz`, `cmd_timeout_sec`, `stop_burst_sec` | 20.0, 0.5, 0.5 | velocity stream, watchdog, zero burst |
+| `control_frequency`, `cmd_timeout` | 0.0 (unset) | the driver contract's names of `cmd_rate_hz` and `cmd_timeout_sec`: set, they win; both names then show the value in use |
+| `velocity_via`, `nav_cmd_topic`, `nav_cmd_rate_hz` | `axis`, `/NAV_CMD`, 10.0 | `axis` or `nav_cmd` ([above](#velocity-via-nav_cmd)) |
 | `auto_regular_mode` | true | regular mode at the start of an episode, from navigation mode since boot only |
 | `max_vx`, `max_vy`, `max_wz` | 1.0, 0.5, 1.0 | `cmd_vel` clamp; the overspeed guard uses them |
 | `full_scale.<gait>.vx`, `.vy`, `.wz` | 5.0, 2.0, 3.0 for `basic`, `stair`, `flat_agile`, `stair_agile` | speed at axis value 1 per gait: calibrate |
@@ -197,7 +235,9 @@ a full scale and `sleep_minutes` outside [5, 30] only warn.
 | `angle_unit` | `auto` | `auto`, `rad`, `deg` |
 | `odom_frame`, `base_frame`, `imu_frame`, `gps_frame` | `odom`, `base_link`, `imu_link`, `base_link` | message frames |
 | `publish_tf` | false | `odom` → `base_link` from the dead reckoning |
-| `state_hz`, `state_timeout_sec` | 2.0, 1.5 | no report for this long: disconnected (and not drivable) |
+| `odom_rate_hz` | 20.0 | `odom` rate |
+| `imu_source`, `imu_input_topic` | `topic`, `/IMU` | `topic`, `protocol` or `none` |
+| `state_hz`, `state_timeout_sec` | 2.0, 1.0 | no report for this long: disconnected (zeros, diagnostics ERROR) |
 | `response_timeout_sec` | 1.0 | wait for the call status response |
 | `stand_timeout_sec`, `rl_timeout_sec`, `stand_up_gait` | 10.0, 5.0, `''` | `stand_up` |
 | `transition_timeout_sec` | 10.0 | `sit_down`, `idle`, `damping`, `release_emergency_stop` |

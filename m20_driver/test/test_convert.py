@@ -6,6 +6,7 @@ from m20_driver import protocol as p
 from m20_driver.convert import (
     AngleUnitDetector,
     battery_summary,
+    extrapolate,
     gps_status,
     Odometry2D,
     quaternion_from_rpy,
@@ -121,3 +122,13 @@ def test_battery_summary():
 def test_gps_status():
     """NMEA fix quality to NavSatStatus: 1, 3 fix; 2 SBAS; 4, 5 GBAS (RTK); others no fix."""
     assert [gps_status(q) for q in range(9)] == [-1, 0, 1, 0, 2, 2, -1, -1, -1]
+
+
+def test_extrapolate_carries_the_pose_by_the_twist():
+    """Straight, sideways in a turned frame, a turn, and no time."""
+    assert extrapolate((1.0, 2.0, 0.0), (0.5, 0.0, 0.0), 0.1) == pytest.approx((1.05, 2.0, 0.0))
+    x, y, yaw = extrapolate((0.0, 0.0, math.pi / 2), (0.0, 1.0, 0.0), 0.2)
+    assert (x, y, yaw) == pytest.approx((-0.2, 0.0, math.pi / 2))
+    x, y, yaw = extrapolate((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.1)
+    assert (x, y, yaw) == pytest.approx((0.0, 0.0, 0.1))
+    assert extrapolate((1.0, 1.0, 3.1), (1.0, 1.0, 1.0), 0.0) == (1.0, 1.0, 3.1)

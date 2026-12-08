@@ -764,3 +764,25 @@ def test_control_right_fails_without_a_robot(ros):
     rig = start(ros, port=9)
     response = rig.call('control_right')
     assert not response.success and 'no reports' in response.message
+
+
+def test_odom_at_its_own_rate_between_reports(ros):
+    """odom_rate_hz 50 with motion reports at 20 Hz: about 50 Hz, the pose moving smoothly."""
+    rig = driving_rig(ros, odom_rate_hz=50.0)
+    rig.got['odom'].clear()
+    begin = time.monotonic()
+    time.sleep(2.0)
+    count = len(rig.got['odom'])
+    assert count >= 0.85 * 50.0 * (time.monotonic() - begin), count
+    odom = rig.got['odom'][-1]
+    assert odom.pose.covariance[0] > 0.0 and odom.twist.covariance[0] > 0.0
+
+
+def test_odom_stops_when_the_reports_stop(ros):
+    """The robot goes silent: no odom after state_timeout_sec."""
+    rig = driving_rig(ros)
+    rig.server.close()
+    time.sleep(1.5)
+    rig.got['odom'].clear()
+    time.sleep(0.5)
+    assert rig.got['odom'] == []

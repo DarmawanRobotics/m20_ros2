@@ -66,6 +66,8 @@
     imu_frame: imu_link
     gps_frame: base_link              # gps/fix header (the description has no GPS frame)
     publish_tf: false                 # odom -> base_link TF from the dead-reckoned odometry
+    odom_rate_hz: 20.0                # odom at a fixed rate (motion reports: 10 Hz); the pose of
+                                      # the last report carried on by its twist (at most 0.2 s)
     state_hz: 2.0                     # the state topic (diagnostic_msgs/DiagnosticStatus)
     state_timeout_sec: 1.5            # no status report for this long: disconnected
     low_battery: 0.2                  # 0-1, warn below

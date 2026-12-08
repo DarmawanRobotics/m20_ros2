@@ -21,6 +21,7 @@ from m20_driver import protocol as p
 from m20_driver.convert import (
     AngleUnitDetector,
     battery_summary,
+    extrapolate,
     finite_or,
     gps_status,
     Odometry2D,
@@ -61,6 +62,7 @@ HUNG_SEC = 1.0              # velocity loop silent this long: heartbeats pause
 SIGN_CHECK_SEC = 2.0
 SDK_MOVING = (0.25, 0.25, 1.0)   # the official client's isMoving: |LinearX|, |LinearY|, |OmegaZ|
 SHUTDOWN_ZEROS = 3
+ODOM_EXTRAPOLATE_SEC = 0.2  # odom: the last report's pose carried on by its twist this long
 CONTROL_CONFIRM_SEC = 3.0   # control_right: the usage mode reported (basic status, 2 Hz)
 FIRMWARE_UNKNOWN = 'unknown (not in the protocol)'
 MODELS = {'STD': 'Lynx M20', 'PRO': 'Lynx M20 Pro'}   # basic status Version
@@ -89,6 +91,7 @@ FLOAT_PARAMS = {
     'heartbeat_hz': 5.0,
     'cmd_rate_hz': 20.0,
     'cmd_timeout_sec': 0.5,
+    'odom_rate_hz': 20.0,
     'stop_burst_sec': 0.5,
     'max_vx': 1.0,
     'max_vy': 0.5,
@@ -101,8 +104,8 @@ FLOAT_PARAMS = {
     'transition_timeout_sec': 10.0,
     'low_battery': 0.2,
 }
-POSITIVE = ('heartbeat_hz', 'cmd_rate_hz', 'cmd_timeout_sec', 'stop_burst_sec', 'max_vx',
-            'max_vy', 'max_wz', 'state_hz', 'state_timeout_sec', 'response_timeout_sec',
+POSITIVE = ('heartbeat_hz', 'cmd_rate_hz', 'cmd_timeout_sec', 'odom_rate_hz', 'stop_burst_sec',
+            'max_vx', 'max_vy', 'max_wz', 'state_hz', 'state_timeout_sec', 'response_timeout_sec',
             'stand_timeout_sec', 'rl_timeout_sec', 'transition_timeout_sec')
 BOOL_PARAMS = {
     'auto_regular_mode': True,
@@ -309,6 +312,7 @@ class M20DriverNode(Node):
 
         self.create_timer(0.5, self.watch_connection)
         self.create_timer(0.02, self.publish_reports)
+        self.create_timer(1.0 / v['odom_rate_hz'], self.publish_odometry)
         self.create_timer(1.0 / v['state_hz'], self.publish_state)
         self.create_timer(1.0, self.publish_diagnostics)
 
@@ -844,18 +848,15 @@ class M20DriverNode(Node):
     # ------------------------------------------------------------------ publishing
 
     def publish_reports(self):
-        """Publish odometry, IMU and joints per motion report, battery and GPS per device one."""
+        """Publish IMU and joints per motion report, battery and GPS per device report."""
         with self._data_lock:
             motion, new_motion = self._motion, self._new_motion
             device, new_device = self._device, self._new_device
             self._new_motion = self._new_device = False
-            pose = (self._odometry.x, self._odometry.y, self._odometry.yaw)
             wheels = list(self._wheels.angles)
-            twist = self._twist
             unit = self._angles.unit
         stamp = self.get_clock().now().to_msg()
         if motion is not None and new_motion:
-            self._odom_pub.publish(self.odometry(twist, pose, stamp))
             self._imu_pub.publish(self.imu(motion, unit, stamp))
             if motion.joints is not None:
                 self._joint_pub.publish(self.joint_state(motion, wheels, stamp))
@@ -865,6 +866,23 @@ class M20DriverNode(Node):
                 self._battery_pub.publish(battery)
             if device.gps is not None:
                 self._gps_pub.publish(self.gps(device.gps, stamp))
+
+    def publish_odometry(self):
+        """
+        Publish odom at odom_rate_hz while motion reports arrive (they come at 10 Hz).
+
+        The pose is the dead reckoning of the last report carried on by its twist (at most
+        ODOM_EXTRAPOLATE_SEC); without reports for state_timeout_sec nothing is published.
+        """
+        now = time.monotonic()
+        with self._data_lock:
+            report_time = self._motion_time
+            pose = (self._odometry.x, self._odometry.y, self._odometry.yaw)
+            twist = self._twist
+        if report_time is None or now - report_time > self._state_timeout:
+            return
+        pose = extrapolate(pose, twist, min(now - report_time, ODOM_EXTRAPOLATE_SEC))
+        self._odom_pub.publish(self.odometry(twist, pose, self.get_clock().now().to_msg()))
 
     def odometry(self, twist, pose, stamp) -> Odometry:
         """Dead-reckoned pose; twist in base_link as reported."""

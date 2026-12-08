@@ -164,6 +164,24 @@ class Odometry2D:
         return True
 
 
+def extrapolate(pose: Tuple[float, float, float], twist: Tuple[float, float, float],
+                dt: float) -> Tuple[float, float, float]:
+    """
+    Carry a planar pose (x, y, yaw) forward by a body twist (vx, vy, wz) for dt seconds.
+
+    Odometry is published at a fixed rate between the motion reports (10 Hz): the pose of the
+    last report moved on by its velocities, so the published pose keeps moving smoothly.
+    """
+    x, y, yaw = pose
+    vx, vy, wz = twist
+    if dt <= 0.0:
+        return x, y, yaw
+    mid = yaw + 0.5 * wz * dt                     # midpoint heading over the step
+    c, s = math.cos(mid), math.sin(mid)
+    return (x + (c * vx - s * vy) * dt, y + (s * vx + c * vy) * dt,
+            math.remainder(yaw + wz * dt, TWO_PI))
+
+
 class WheelAngles:
     """Wheel angles integrated from the reported wheel speeds (for the URDF only)."""
 

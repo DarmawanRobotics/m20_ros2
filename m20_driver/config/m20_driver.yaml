@@ -1,0 +1,36 @@
+# m20_driver_node: the DEEP Robotics Lynx M20 over its TCP/UDP JSON protocol and /NAV_CMD.
+# Keyed /** so the file reaches the node in any namespace.
+/**:
+  ros__parameters:
+    model: m20                  # m20 | m20s | s10: the protocol dialect and differences (model table)
+    robot_ip: 10.21.31.103      # the motion host (AOS), protocol server (Software Development Guide 1.1.2)
+    transport: tcp              # tcp (port 30001) | udp (port 30000); the M20 has no encryption
+    port: 0                     # 0: the model's port for the transport
+    heartbeat_rate: 2.0         # Hz, at least 1
+    link_timeout: 1.0           # s without a status report: link lost, reconnect
+    reconnect_period: 1.0       # s between connection attempts
+    connect_timeout: 2.0        # s
+    request_timeout: 3.0        # s for the status report to show a command took effect (the M20 answers none)
+    stand_timeout: 15.0         # s for stand_up to see the robot standing
+
+    velocity_via: topic         # topic: /NAV_CMD (drdds, m/s, rad/s, Navigation mode) | axis: the axis command (Regular mode)
+    nav_cmd_topic: /NAV_CMD
+    axis_full_scale_vx: 0.0     # velocity_via axis only: the robot's speed at full stick, m/s, m/s, rad/s:
+    axis_full_scale_vy: 0.0     #   not in the guide; measure first (0: axis refuses to start)
+    axis_full_scale_wz: 0.0
+    control_frequency: 20.0     # Hz, axis commands (topic: always 10 Hz, the guide's rate)
+    cmd_timeout: 0.5            # s without cmd_vel: zero
+    zero_hold: 1.0              # s of zeros after cmd_timeout, then nothing is sent
+    max_vx: 1.0                 # m/s, the clamp: the M20 guide gives no velocity range,
+    max_vy: 0.5                 # m/s  so these are conservative values
+    max_wz: 1.0                 # rad/s
+
+    odom_frame: odom
+    base_frame: base_link
+    publish_tf: false           # the estimator (or Dharma localization) owns odom -> base
+    odom_rate: 50.0             # Hz
+    odom_yaw_source: imu        # imu: heading from the IMU orientation | integrate: from wz
+
+    imu_source: topic           # topic: republish imu_input_topic | protocol: 10 Hz from the motion report | none
+    imu_input_topic: /IMU       # the robot's IMU, 200 Hz
+    imu_frame: imu_link

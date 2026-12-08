@@ -849,3 +849,71 @@ def test_imu_source_is_checked(ros):
     """An unknown imu_source stops the driver before it contacts the robot."""
     rig = start(ros, imu_source='vendor')
     assert rig.node.invalid and rig.server.heartbeats == 0
+
+
+def test_contract_parameter_names_win(ros):
+    """cmd_timeout and control_frequency (contract names) set the watchdog and the rate."""
+    rig = start(ros, cmd_timeout=0.3, control_frequency=25.0)
+    assert not rig.node.invalid
+    assert rig.node._gate.config.cmd_timeout_sec == pytest.approx(0.3)
+    assert rig.node.get_parameter('cmd_timeout_sec').value == pytest.approx(0.5)  # as declared
+    assert rig.node._v['cmd_rate_hz'] == pytest.approx(25.0)
+    rig = start(ros)
+    assert rig.node.get_parameter('cmd_timeout').value == pytest.approx(0.5)      # the one in use
+    assert rig.node.get_parameter('control_frequency').value == pytest.approx(20.0)
+    assert start(ros, cmd_timeout=-1.0).node.invalid
+
+
+def driver_process(port: int, *extra: str):
+    """Start the installed driver as its own process against the fake robot."""
+    import subprocess
+    import sys
+    args = [sys.executable, '-m', 'm20_driver.driver_node', '--ros-args',
+            '-r', f'__ns:=/m20_proc_{os.getpid()}_{next(RIGS)}',
+            '-p', 'robot_ip:=127.0.0.1', '-p', f'robot_port:={port}',
+            '-p', 'local_ip:=127.0.0.1', '-p', 'imu_source:=protocol'] + list(extra)
+    return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@pytest.mark.parametrize('sig', ['SIGTERM', 'SIGINT'])
+def test_signal_sends_zeros_and_exits_within_2_s(sig):
+    """SIGTERM or SIGINT while driving and a service blocks: zeros out, exit within 2 s."""
+    import signal
+    robot = FakeM20(motion_state=RL)
+    server = FakeServer(robot, rate_scale=2.0)
+    process = driver_process(server.port, '-p', 'response_timeout_sec:=5.0')
+    try:
+        assert wait_for(lambda: server.heartbeats > 0, timeout=10.0)
+        # drive through the protocol: the driver's own cmd_vel needs a ROS publisher
+        rclpy.init()
+        node = rclpy.create_node('m20_signal_test')
+        ns = process.args[process.args.index('-r') + 1].split(':=')[1]
+        pub = node.create_publisher(geometry_msgs.Twist, f'{ns}/cmd_vel', 10)
+        client = node.create_client(Trigger, f'{ns}/lights_on')
+        assert client.wait_for_service(timeout_sec=10.0)
+        end = time.monotonic() + 1.0
+        while time.monotonic() < end:
+            pub.publish(twist())
+            time.sleep(0.05)
+        moving = time.monotonic()
+        while not any(i['X'] != 0.0 for i in robot.since(moving, p.AXIS)):
+            pub.publish(twist(0.5))
+            time.sleep(0.05)
+            assert time.monotonic() - moving < 10.0, 'never drove'
+        server.respond = False
+        client.call_async(Trigger.Request())             # blocks a service thread for 5 s
+        time.sleep(0.2)
+        pub.publish(twist(0.5))
+        stop = time.monotonic()
+        process.send_signal(getattr(signal, sig))
+        process.wait(timeout=5.0)
+        took = time.monotonic() - stop
+        node.destroy_node()
+        rclpy.shutdown()
+        assert took < 2.0, took
+        after = [items['X'] for items in robot.since(stop, p.AXIS)]
+        assert after and after[-1] == 0.0
+    finally:
+        if process.poll() is None:
+            process.kill()
+        server.close()

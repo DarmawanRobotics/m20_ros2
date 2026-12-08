@@ -10,6 +10,7 @@ state it then reports.
 """
 
 import math
+import signal
 import socket
 import sys
 import threading
@@ -43,6 +44,7 @@ import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import BatteryState, Imu, JointState, NavSatFix, NavSatStatus
 from std_msgs.msg import String
@@ -64,6 +66,7 @@ HUNG_SEC = 1.0              # velocity loop silent this long: heartbeats pause
 SIGN_CHECK_SEC = 2.0
 SDK_MOVING = (0.25, 0.25, 1.0)   # the official client's isMoving: |LinearX|, |LinearY|, |OmegaZ|
 SHUTDOWN_ZEROS = 3
+SHUTDOWN_WAIT_SEC = 1.0     # running callbacks get this long at shutdown (exit within 2 s)
 ODOM_EXTRAPOLATE_SEC = 0.2  # odom: the last report's pose carried on by its twist this long
 CONTROL_CONFIRM_SEC = 3.0   # control_right: the usage mode reported (basic status, 2 Hz)
 FIRMWARE_UNKNOWN = 'unknown (not in the protocol)'
@@ -93,13 +96,15 @@ FLOAT_PARAMS = {
     'heartbeat_hz': 5.0,
     'cmd_rate_hz': 20.0,
     'cmd_timeout_sec': 0.5,
+    'cmd_timeout': 0.0,             # the driver contract's names: set (> 0), they win over
+    'control_frequency': 0.0,       # cmd_timeout_sec and cmd_rate_hz
     'odom_rate_hz': 20.0,
     'stop_burst_sec': 0.5,
     'max_vx': 1.0,
     'max_vy': 0.5,
     'max_wz': 1.0,
     'state_hz': 2.0,
-    'state_timeout_sec': 1.5,
+    'state_timeout_sec': 1.0,
     'response_timeout_sec': 1.0,
     'stand_timeout_sec': 10.0,
     'rl_timeout_sec': 5.0,
@@ -270,6 +275,7 @@ class M20DriverNode(Node):
         self._sign_warning = False
         self._was_connected = False
         self._abort_seq = 0
+        self._stopping = False
         self._velocity_tick = time.monotonic()
 
         self._link = RobotLink(
@@ -360,6 +366,17 @@ class M20DriverNode(Node):
             v[name] = bool(self.declare_parameter(name, default).value)
         for name, default in STRING_PARAMS.items():
             v[name] = str(self.declare_parameter(name, default).value)
+        # the contract's cmd_timeout and control_frequency win when set; both names then show
+        # the value in use
+        for contract, own in (('cmd_timeout', 'cmd_timeout_sec'),
+                              ('control_frequency', 'cmd_rate_hz')):
+            value = v.pop(contract)
+            if not (isinstance(value, float) and math.isfinite(value) and value >= 0.0):
+                v[own] = value                          # validate() names it
+            elif value > 0.0:
+                v[own] = value
+            if isinstance(v[own], float) and math.isfinite(v[own]) and v[own] > 0.0:
+                self.set_parameters([Parameter(contract, value=v[own])])
         return v
 
     def _number(self, name: str, default, kind):
@@ -541,6 +558,8 @@ class M20DriverNode(Node):
         """Send what the velocity gate decides for this period."""
         now = time.monotonic()
         self._velocity_tick = now
+        if self._stopping:
+            return
         view = self.robot_view()
         with self._axis_lock:
             for message, items in self._gate.tick(now, view):
@@ -1289,23 +1308,43 @@ class M20DriverNode(Node):
         ]
         return status
 
+    def stop_motion(self):
+        """
+        Shutdown, first step: no more velocity, waiting services abort, zeros out.
+
+        Zeros go out when the last axis command sent was motion (however old). The M20 has no
+        control lease to release; the heartbeat ends with the link (destroy_node).
+        """
+        if self._link is None:
+            return
+        self._stopping = True
+        self._abort_seq += 1                    # services waiting for the robot return now
+        if is_motion(self._gate.last_axis):
+            with self._axis_lock:
+                for _ in range(SHUTDOWN_ZEROS):
+                    self._link.send(p.AXIS, p.axis_items())
+                    time.sleep(0.02)
+                self._gate.record_sent(p.axis_items(), time.monotonic())
+
     def destroy_node(self):
         """Send zeros when the last axis command sent was motion (however old); close the link."""
         if self._link is not None:
             try:
-                if is_motion(self._gate.last_axis):
-                    with self._axis_lock:
-                        for _ in range(SHUTDOWN_ZEROS):
-                            self._link.send(p.AXIS, p.axis_items())
-                            time.sleep(0.02)
+                self.stop_motion()
             finally:
                 self._link.stop()
         super().destroy_node()
 
 
+def terminate(_signum, _frame):
+    """Handle SIGTERM like SIGINT (systemd, docker and launch stop with SIGTERM)."""
+    raise KeyboardInterrupt
+
+
 def main(args=None):
     """Spin the driver; e-stop, services, velocity and publishing on their own threads."""
     rclpy.init(args=args)
+    signal.signal(signal.SIGTERM, terminate)      # like SIGINT: zeros, then exit within 2 s
     node = M20DriverNode()
     executor = MultiThreadedExecutor(num_threads=EXECUTOR_THREADS)
     executor.add_node(node)
@@ -1317,7 +1356,8 @@ def main(args=None):
         if rclpy.ok():
             raise
     finally:
-        executor.shutdown()
+        node.stop_motion()
+        executor.shutdown(timeout_sec=SHUTDOWN_WAIT_SEC)
         invalid = bool(node.invalid)
         node.destroy_node()
         try:

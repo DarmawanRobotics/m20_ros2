@@ -19,6 +19,8 @@
     # then nothing, even while zero Twists keep arriving.
     cmd_rate_hz: 20.0                 # the document's rate (the official client: 12.5)
     cmd_timeout_sec: 0.5              # cmd_vel older than this is stale (>= 2 command periods)
+    # cmd_timeout: 0.5                # the Dharma driver contract's names for cmd_timeout_sec
+    # control_frequency: 20.0         # and cmd_rate_hz: set, they win
     stop_burst_sec: 0.5               # zeros sent after the last motion, then silence
     auto_regular_mode: true           # navigation mode since boot (regular never seen): ask for
                                       # regular mode when a motion episode starts (3 tries
@@ -74,7 +76,8 @@
     odom_rate_hz: 20.0                # odom at a fixed rate (motion reports: 10 Hz); the pose of
                                       # the last report carried on by its twist (at most 0.2 s)
     state_hz: 2.0                     # the state topic (diagnostic_msgs/DiagnosticStatus)
-    state_timeout_sec: 1.5            # no status report for this long: disconnected
+    state_timeout_sec: 1.0            # no status report for this long: disconnected (the
+                                      # contract's link loss: zeros, diagnostics ERROR)
     low_battery: 0.2                  # 0-1, warn below
 
     # Services: each succeeds only when the robot confirmed it (call status response; for

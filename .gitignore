@@ -1,0 +1,33 @@
+# ---- env / secrets ----
+.env
+*.pem
+*.key
+
+# ---- colcon build artifacts ----
+build/
+install/
+log/
+
+# ---- rosbag recordings ----
+*.bag
+*.db3
+*_bag/
+rosbag2_*/
+
+# ---- python ----
+__pycache__/
+*.py[cod]
+
+# ---- editors ----
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ---- OS junk ----
+.DS_Store
+Thumbs.db
+
+# ---- misc ----
+*.log
+.cache/

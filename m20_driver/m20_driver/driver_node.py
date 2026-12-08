@@ -61,6 +61,8 @@ HUNG_SEC = 1.0              # velocity loop silent this long: heartbeats pause
 SIGN_CHECK_SEC = 2.0
 SDK_MOVING = (0.25, 0.25, 1.0)   # the official client's isMoving: |LinearX|, |LinearY|, |OmegaZ|
 SHUTDOWN_ZEROS = 3
+FIRMWARE_UNKNOWN = 'unknown (not in the protocol)'
+MODELS = {'STD': 'Lynx M20', 'PRO': 'Lynx M20 Pro'}   # basic status Version
 
 GAIT_PARAMS = {name: gait for gait, name in GAIT_NAMES.items()}
 GAIT_SERVICES = {f'gait_{name}': gait for gait, name in GAIT_NAMES.items()}
@@ -194,7 +196,10 @@ class M20DriverNode(Node):
             self.get_logger().warn(text)
         self.invalid = errors
         self._link = None
+        namespace = self.get_namespace().strip('/')
+        self.status_name = f'{namespace}/driver' if namespace else 'driver'
         self._state_pub = self.create_publisher(DiagnosticStatus, 'state', 10)
+        self._diag_pub = self.create_publisher(DiagnosticArray, 'diagnostics', 10)
         if errors:
             for text in errors:
                 self.get_logger().error(f'invalid parameter: {text}')
@@ -202,6 +207,7 @@ class M20DriverNode(Node):
                                     'not contacted)')
             self.create_timer(1.0, self.publish_invalid)
             return
+        self._control_mode = p.USAGE_REGULAR    # the usage mode the velocity path needs
 
         self._v = v
         self._response_timeout = v['response_timeout_sec']
@@ -270,7 +276,6 @@ class M20DriverNode(Node):
         self._joint_pub = self.create_publisher(JointState, 'joint_states', 10)
         self._battery_pub = self.create_publisher(BatteryState, 'battery', 10)
         self._gps_pub = self.create_publisher(NavSatFix, 'gps/fix', 10)
-        self._diag_pub = self.create_publisher(DiagnosticArray, 'diagnostics', 10)
 
         # cmd_vel and the velocity timer, the emergency stop and the other services each have
         # their own group: a blocking service never delays the watchdog or the emergency stop
@@ -1039,17 +1044,70 @@ class M20DriverNode(Node):
         self._state_pub.publish(status)
 
     def publish_invalid(self):
-        """Publish the parameter errors as the state (the driver did not start)."""
+        """Publish the parameter errors as state and diagnostics (the driver did not start)."""
         status = DiagnosticStatus(name='m20', hardware_id='m20', level=DiagnosticStatus.ERROR)
         status.message = 'invalid parameters: ' + '; '.join(self.invalid)
         status.values = [KeyValue(key='connected', value='false')]
         self._state_pub.publish(status)
+        driver = DiagnosticStatus(name=self.status_name, hardware_id='m20',
+                                  level=DiagnosticStatus.ERROR, message=status.message)
+        values = {'connected': 'false', 'control': 'not held', 'mode': 'unknown',
+                  'faults': status.message, 'model': MODELS['STD'], 'firmware': FIRMWARE_UNKNOWN}
+        driver.values = [KeyValue(key=k, value=v) for k, v in values.items()]
+        msg = DiagnosticArray(status=[driver])
+        msg.header.stamp = self.get_clock().now().to_msg()
+        self._diag_pub.publish(msg)
+
+    def control(self):
+        """
+        Return (held, reason): the driver holds the robot's control.
+
+        The M20 has no control lease: the driver holds it while the robot reports the usage mode
+        the velocity path needs and nobody took it over (takeover latch, E006).
+        """
+        if not self.connected():
+            return False, 'no reports from the robot'
+        basic = self.latest_basic()
+        if basic is None or basic.usage_mode is None:
+            return False, 'usage mode not reported yet'
+        if basic.usage_mode != self._control_mode:
+            return False, (f'{p.name_of(p.USAGE_MODES, basic.usage_mode)} mode, '
+                           f'{p.name_of(p.USAGE_MODES, self._control_mode)} needed: '
+                           'call control_right')
+        lost = self._gate.control_lost()
+        if lost is not None:
+            return False, lost
+        return True, ''
+
+    def contract_values(self, values: dict) -> dict:
+        """Return the driver contract's diagnostics keys from the state values."""
+        held, reason = self.control()
+        basic = self.latest_basic()
+        with self._data_lock:
+            errors = self._errors
+        mode = (f'{values["usage_mode"]} mode, {values["motion_state"]}' if 'usage_mode' in values
+                else values['motion_state'])
+        return {
+            'connected': values['connected'],
+            'control': 'held' if held else 'not held',
+            'control_detail': reason or '-',
+            'mode': mode,
+            'faults': '; '.join(e.describe() for e in errors),
+            'model': MODELS.get(basic.version, MODELS['STD']) if basic else MODELS['STD'],
+            'firmware': FIRMWARE_UNKNOWN,
+        }
 
     def publish_diagnostics(self):
         """Publish link health, robot errors, temperatures and power for the dashboard."""
         values = self.state_values()
         level, message = self.state_level(values)
-        driver = DiagnosticStatus(name='m20_driver', hardware_id='m20', level=level,
+        contract = self.contract_values(values)
+        if contract['faults'] and level < DiagnosticStatus.ERROR:
+            level = DiagnosticStatus.ERROR              # the contract: a fault is an ERROR
+        if contract['control'] != 'held':
+            level = max(level, DiagnosticStatus.WARN)
+            message += f', control not held ({contract["control_detail"]})'
+        driver = DiagnosticStatus(name=self.status_name, hardware_id='m20', level=level,
                                   message=message)
         link = {
             'heartbeats': self._link.heartbeats,
@@ -1064,10 +1122,12 @@ class M20DriverNode(Node):
                 link[f'full_scale.{gait}.{key}_estimate'] = (
                     '-' if estimate is None else f'{estimate:.2f}')
         if self._sign_warning:
-            driver.level = DiagnosticStatus.WARN
+            driver.level = max(driver.level, DiagnosticStatus.WARN)
             driver.message += ', reported speed opposite to cmd_vel with Direction=Back'
-        driver.values = [KeyValue(key=k, value=str(v)) for k, v in
-                         list(values.items()) + list(link.items())]
+        merged = dict(contract)
+        merged.update((k, v) for k, v in values.items() if k not in contract)
+        merged.update(link)
+        driver.values = [KeyValue(key=k, value=str(v)) for k, v in merged.items()]
 
         with self._data_lock:
             errors, device = self._errors, self._device

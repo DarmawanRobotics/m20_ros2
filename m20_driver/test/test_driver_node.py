@@ -678,3 +678,63 @@ def test_overspeed_disarms(ros):
     begin = time.monotonic()
     thread.join()
     assert [x for x in rig.x_since(begin) if x != 0.0] == []
+
+
+# ---------------------------------------------------------------- driver contract
+
+
+def driver_status(rig, **expected):
+    """Return the latest <ns>/driver diagnostics status whose values include expected."""
+    name = rig.node.get_namespace().strip('/') + '/driver'
+    for array in reversed(list(rig.got['diag'])):
+        for status in array.status:
+            values = values_of(status)
+            if status.name == name and all(values.get(k) == v for k, v in expected.items()):
+                return status
+    return None
+
+
+def test_diagnostics_driver_status_has_the_contract_keys(ros):
+    """<ns>/driver: connected, control, mode, faults, model, firmware; a fault is an ERROR."""
+    rig = driving_rig(ros)
+    assert wait_for(lambda: driver_status(rig, connected='true', control='held'))
+    status = driver_status(rig, connected='true', control='held')
+    values = values_of(status)
+    for key in ('connected', 'control', 'mode', 'faults', 'model', 'firmware'):
+        assert key in values, key
+    assert values['mode'] == 'regular mode, rl_control'
+    assert values['model'] == 'Lynx M20' and 'LeftFrontHipX' in values['faults']
+    assert status.level == diagnostic_msgs.DiagnosticStatus.ERROR     # the robot reports 0x8001
+    rig.robot.errors = []
+    assert wait_for(lambda: driver_status(rig, faults=''))
+    assert driver_status(rig, faults='').level == diagnostic_msgs.DiagnosticStatus.OK
+
+
+def test_diagnostics_control_not_held_in_another_usage_mode(ros):
+    """Navigation mode (the remote's app took it): control not held, WARN."""
+    robot = FakeM20(motion_state=RL)
+    robot.errors = []
+    robot.usage_mode = p.USAGE_NAVIGATION
+    rig = start(ros, robot)
+    assert wait_for(lambda: driver_status(rig, connected='true', control='not held'))
+    status = driver_status(rig, connected='true', control='not held')
+    assert status.level == diagnostic_msgs.DiagnosticStatus.WARN
+    assert 'control_right' in values_of(status)['control_detail']
+
+
+def test_diagnostics_without_a_robot_say_not_connected(ros):
+    """No robot: diagnostics at 1 Hz, connected false, ERROR; nothing crashes."""
+    rig = start(ros, port=9)                         # discard port: nothing answers
+    assert wait_for(lambda: driver_status(rig, connected='false'), timeout=4.0)
+    status = driver_status(rig, connected='false')
+    assert status.level == diagnostic_msgs.DiagnosticStatus.ERROR
+    assert values_of(status)['control'] == 'not held'
+
+
+def test_invalid_parameters_still_publish_diagnostics(ros):
+    """An invalid value: the <ns>/driver status is an ERROR naming it."""
+    rig = start(ros, cmd_rate_hz=0.0)
+    assert wait_for(lambda: driver_status(rig, connected='false'))
+    status = driver_status(rig, connected='false')
+    assert status.level == diagnostic_msgs.DiagnosticStatus.ERROR
+    assert 'cmd_rate_hz' in status.message

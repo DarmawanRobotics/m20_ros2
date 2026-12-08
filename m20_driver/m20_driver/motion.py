@@ -306,6 +306,15 @@ class VelocityGate:
                 return f'disarmed:{self._disarm}', True
             return ('driving', False) if self._driving else ('idle', False)
 
+    def control_lost(self) -> Optional[str]:
+        """Return why another client has the robot (takeover, axis_owner_other), else None."""
+        with self._lock:
+            if self._latched:
+                return 'takeover'
+            if self._yield_e006:
+                return 'axis_owner_other'
+            return None
+
     def record_sent(self, items: dict, now: float):
         """Note an axis command sent outside tick() (emergency_stop's zero); a burst stays due."""
         with self._lock:

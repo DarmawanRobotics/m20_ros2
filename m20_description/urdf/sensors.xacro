@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<!--
+  Sensor frames of the Lynx M20, from the Hardware Parameters V1.0.4-0, section 1.10 "Sensor
+  Coordinates" (body frame, mm). The manual gives positions only, no rotations: every frame is
+  taken parallel to base_link (DEEP Robotics' URDF does the same for the LiDARs).
+
+  /LIDAR/POINTS is one cloud for both LiDARs, published by the robot; its header frame is not
+  documented: check it on the robot (README, "Verify on the robot").
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="sensor_frame" params="name parent xyz rpy">
+    <link name="${name}"/>
+    <joint name="${name}_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="${name}"/>
+      <origin xyz="${xyz}" rpy="${rpy}"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:macro name="sensors" params="imu_rpy:='0 0 0'">
+    <xacro:sensor_frame name="imu_link" parent="base_link"
+      xyz="0.0632 -0.0268 -0.0435" rpy="${imu_rpy}"/>
+
+    <xacro:sensor_frame name="front_lidar_link" parent="base_link"
+      xyz="0.32028 0 -0.013" rpy="0 0 0"/>
+    <xacro:sensor_frame name="rear_lidar_link" parent="base_link"
+      xyz="-0.32028 0 -0.013" rpy="0 0 0"/>
+
+    <!-- the manual gives no rotation: the rear camera is taken to look backwards -->
+    <xacro:sensor_frame name="front_camera_link" parent="base_link"
+      xyz="0.37646 0 0.03738" rpy="0 0 0"/>
+    <xacro:sensor_frame name="rear_camera_link" parent="base_link"
+      xyz="-0.37646 0 0.03738" rpy="0 0 3.14159"/>
+  </xacro:macro>
+</robot>

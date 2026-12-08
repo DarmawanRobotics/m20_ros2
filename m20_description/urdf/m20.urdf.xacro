@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<!--
+  DEEP Robotics Lynx M20: body, 16 joints (per leg HipX, HipY, Knee, Wheel; the names of the
+  driver's joint_states) and the sensor frames.
+    xacro m20.urdf.xacro                     everything
+    xacro m20.urdf.xacro use_sensors:=false  body and legs only
+    xacro m20.urdf.xacro imu_rpy:="0 0 3.14159"  another IMU mounting rotation
+-->
+<robot name="m20" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:arg name="use_sensors" default="true"/>
+  <xacro:arg name="imu_rpy" default="0 0 0"/>
+
+  <xacro:include filename="$(find m20_description)/urdf/m20_body.xacro"/>
+  <xacro:include filename="$(find m20_description)/urdf/sensors.xacro"/>
+
+  <xacro:body/>
+  <xacro:if value="$(arg use_sensors)">
+    <xacro:sensors imu_rpy="$(arg imu_rpy)"/>
+  </xacro:if>
+</robot>

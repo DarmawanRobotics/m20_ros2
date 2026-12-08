@@ -17,7 +17,7 @@ fail=0
 pids=()
 
 cleanup() {
-  for p in "${pids[@]}"; do kill -INT "$p" 2>/dev/null; done
+  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
   sleep 2
   for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null; done
 }

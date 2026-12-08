@@ -1408,6 +1408,8 @@ def main(args=None):
     """Spin the driver; e-stop, services, velocity and publishing on their own threads."""
     rclpy.init(args=args)
     signal.signal(signal.SIGTERM, terminate)      # like SIGINT: zeros, then exit within 2 s
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, terminate)   # started in the background by a shell
     node = M20DriverNode()
     executor = MultiThreadedExecutor(num_threads=EXECUTOR_THREADS)
     executor.add_node(node)

@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ros:foxy-ros-base-focal
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src/m20_ros2
+      - name: Dependencies
+        run: |
+          apt-get update
+          rosdep update --rosdistro foxy --include-eol-distros
+          rosdep install --from-paths src --ignore-src -y --rosdistro foxy
+          apt-get install -y --no-install-recommends liburdfdom-tools
+      - name: Build
+        run: |
+          source /opt/ros/foxy/setup.bash
+          colcon build --event-handlers console_cohesion+ \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release
+      - name: Test (deep_protocol gtests, ament linters)
+        run: |
+          source /opt/ros/foxy/setup.bash
+          colcon test --event-handlers console_cohesion+
+          colcon test-result --verbose
+      - name: Build without drdds (velocity_via axis only)
+        run: |
+          source /opt/ros/foxy/setup.bash
+          DEEP_WITHOUT_DRDDS=1 colcon build --packages-select m20_driver \
+            --build-base build_nodrdds --install-base install_nodrdds \
+            --cmake-args -DWITH_DRDDS=OFF
+      - name: URDF
+        run: |
+          source install/setup.bash
+          for args in "" "use_sensors:=false" "imu_rpy:=1.57 1.57 0"; do
+            xacro src/m20_ros2/m20_description/urdf/m20.urdf.xacro ${args:+"$args"} > /tmp/m20.urdf
+            check_urdf /tmp/m20.urdf > /dev/null && echo "URDF ok: ${args:-defaults}"
+          done
+      - name: Launch files
+        run: |
+          source install/setup.bash
+          ros2 launch m20_bringup bringup.launch.py --show-args > /dev/null
+          ros2 launch m20_driver m20_driver.launch.py --show-args > /dev/null
+          ros2 launch m20_description description.launch.py --show-args > /dev/null
+          ros2 launch m20_description display.launch.py --show-args > /dev/null
+      - name: Driver starts without a robot
+        run: |
+          source install/setup.bash
+          log=/tmp/m20_driver.log
+          timeout -s INT 6 install/m20_driver/lib/m20_driver/m20_driver_node --ros-args \
+            --params-file install/m20_driver/share/m20_driver/config/m20_driver.yaml \
+            -p robot_ip:=127.0.0.1 > "$log" 2>&1 || true
+          cat "$log"
+          grep -q "waiting for the robot" "$log" || { echo "::error::driver did not start"; exit 1; }

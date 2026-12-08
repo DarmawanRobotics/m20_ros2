@@ -116,6 +116,19 @@ CHARGE_STATES = {
     0x1000: 'charge_error',       # from the SDK, not in V1.3.0
 }
 CHARGING_STATES = (1, 2, 3)       # docking, charging, leaving the dock: not to be driven
+# The driver contract's charge_state: idle, docking, charging, undocking, error. On the dock
+# without current (5, the guide: error 0x1007 no current from the dock) is an error.
+CONTRACT_CHARGE_STATES = {0: 'idle', 1: 'docking', 2: 'charging', 3: 'undocking', 4: 'error',
+                          5: 'error', 0x1000: 'error'}
+
+
+def contract_charge_state(charge: Optional[int]) -> Optional[str]:
+    """Return the contract's charge_state of a basic status Charge, None when not reported."""
+    if charge is None:
+        return None
+    return CONTRACT_CHARGE_STATES.get(charge, 'error')
+
+
 HES_STATES = {0: 'not_triggered', 1: 'triggered'}
 DIRECTIONS = {0: 'front', 1: 'back'}
 OOA_STATES = {0: 'not_started', 1: 'idle', 2: 'not_triggered', 3: 'avoiding'}

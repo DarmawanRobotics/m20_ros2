@@ -464,3 +464,66 @@ def test_speed_estimator_per_gait():
     assert estimator.estimates['basic']['wz'] == pytest.approx(3.0)
     assert estimator.estimates['basic']['vy'] is None
     assert estimator.estimates['stair']['vx'] is None
+
+
+# ---------------------------------------------------------------- velocity_via nav_cmd
+
+NAV = {'usage_mode': p.USAGE_NAVIGATION}
+
+
+def nav_gate(**config) -> VelocityGate:
+    """Return a nav_cmd gate that has seen the ready robot in navigation mode once."""
+    g = VelocityGate(VelocityConfig(velocity_via='nav_cmd', **config))
+    assert g.tick(0.0, view(**NAV)) == []
+    return g
+
+
+def test_nav_cmd_carries_the_velocities_clamped_not_ratios():
+    """nav_cmd: m/s and rad/s as given (clamped to max_*), not divided by a full scale."""
+    g = nav_gate(max_wz=1.5)
+    out = run(g, 0.0, 0.5, view(**NAV), cmd=(0.3, -0.12, 1.4))
+    items = axes(out)[-1]
+    assert (items['X'], items['Y'], items['Yaw']) == (0.3, -0.12, 1.4)
+    out = run(g, 0.5, 1.0, view(**NAV), cmd=(3.0, 0.0, -9.0))
+    items = axes(out)[-1]
+    assert (items['X'], items['Yaw']) == (1.0, -1.5)
+    assert g.status() == ('driving', False)
+
+
+def test_nav_cmd_needs_navigation_mode_and_latches_on_regular():
+    """Regular mode reported after navigation: a takeover, cleared by navigation mode."""
+    g = nav_gate()
+    out = run(g, 0.0, 0.5, view(**NAV), cmd=(0.3, 0.0, 0.0))
+    assert xs(out)[-1] == 0.3
+    out = run(g, 0.5, 2.0, view(), cmd=(0.3, 0.0, 0.0))     # someone switched to regular
+    assert [x for x in xs(out) if x != 0.0] == []
+    status, warn = g.status()
+    assert status.startswith('takeover (regular mode)') and 'navigation_mode' in status and warn
+    assert g.control_lost() == 'takeover'
+    assert modes(out) == []
+    out = run(g, 2.0, 2.5, view(**NAV), cmd=(0.0, 0.0, 0.0))
+    assert g.control_lost() is None
+    out = run(g, 2.5, 3.0, view(**NAV), cmd=(0.2, 0.0, 0.0))
+    assert xs(out)[-1] == 0.2
+
+
+def test_nav_cmd_asks_for_navigation_mode_from_regular_since_boot():
+    """auto_regular_mode with nav_cmd: regular since boot, the first motion asks navigation."""
+    g = VelocityGate(VelocityConfig(velocity_via='nav_cmd'))
+    g.tick(0.0, view())
+    out = run(g, 0.05, 2.5, view(), cmd=(0.3, 0.0, 0.0))
+    assert modes(out) == [p.USAGE_NAVIGATION] * 3 and axes(out) == []
+    g2 = VelocityGate(VelocityConfig(velocity_via='nav_cmd'))
+    g2.tick(0.0, view())
+    assert modes(run(g2, 0.05, 0.3, view(), cmd=(0.3, 0.0, 0.0))) == [p.USAGE_NAVIGATION]
+    assert set(xs(run(g2, 0.3, 0.6, view(**NAV), cmd=(0.3, 0.0, 0.0)))) == {0.3}
+
+
+def test_nav_cmd_holds_are_the_services_leaving_navigation():
+    """regular_mode and assist_mode hold with nav_cmd; the status names the hold."""
+    g = nav_gate()
+    g.hold('regular_mode', 0.0)
+    assert g.status() == ('hold:regular_mode', True)
+    assert g.release(VelocityConfig(velocity_via='nav_cmd').mode_holds)
+    assert VelocityConfig().mode_holds == NAV_HOLDS
+    assert VelocityConfig(velocity_via='nav_cmd').mode_service == 'navigation_mode'

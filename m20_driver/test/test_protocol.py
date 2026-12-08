@@ -263,3 +263,11 @@ def test_joint_names_follow_the_report_order():
     assert p.JOINT_ORDER[8] == 'LeftBackHipX' and p.JOINT_NAMES[8] == 'hl_hipx_joint'
     assert [p.JOINT_NAMES[i] for i in p.WHEEL_INDICES] == [
         'fl_wheel_joint', 'fr_wheel_joint', 'hl_wheel_joint', 'hr_wheel_joint']
+
+
+def test_contract_charge_state():
+    """Charge 0-5 and the SDK's 0x1000 become the contract's five charge states."""
+    expected = {0: 'idle', 1: 'docking', 2: 'charging', 3: 'undocking', 4: 'error', 5: 'error',
+                0x1000: 'error', 42: 'error', None: None}
+    for charge, state in expected.items():
+        assert p.contract_charge_state(charge) == state, charge

@@ -69,6 +69,7 @@ class Rig:
             'rl_timeout_sec': 3.0,
             'transition_timeout_sec': 3.0,
             'response_timeout_sec': 1.0,
+            'imu_source': 'protocol',     # the report's IMU (no /IMU on the loopback)
         }
         params.update(overrides)
         namespace = f'm20_test_{os.getpid()}_{next(RIGS)}'     # no cross-talk between tests
@@ -678,3 +679,319 @@ def test_overspeed_disarms(ros):
     begin = time.monotonic()
     thread.join()
     assert [x for x in rig.x_since(begin) if x != 0.0] == []
+
+
+# ---------------------------------------------------------------- driver contract
+
+
+def driver_status(rig, **expected):
+    """Return the latest <ns>/driver diagnostics status whose values include expected."""
+    name = rig.node.get_namespace().strip('/') + '/driver'
+    for array in reversed(list(rig.got['diag'])):
+        for status in array.status:
+            values = values_of(status)
+            if status.name == name and all(values.get(k) == v for k, v in expected.items()):
+                return status
+    return None
+
+
+def test_diagnostics_driver_status_has_the_contract_keys(ros):
+    """<ns>/driver: connected, control, mode, faults, model, firmware; a fault is an ERROR."""
+    rig = driving_rig(ros)
+    assert wait_for(lambda: driver_status(rig, connected='true', control='held'))
+    status = driver_status(rig, connected='true', control='held')
+    values = values_of(status)
+    for key in ('connected', 'control', 'mode', 'faults', 'model', 'firmware'):
+        assert key in values, key
+    assert values['mode'] == 'regular mode, rl_control'
+    assert values['model'] == 'Lynx M20' and 'LeftFrontHipX' in values['faults']
+    assert status.level == diagnostic_msgs.DiagnosticStatus.ERROR     # the robot reports 0x8001
+    rig.robot.errors = []
+    assert wait_for(lambda: driver_status(rig, faults=''))
+    assert driver_status(rig, faults='').level == diagnostic_msgs.DiagnosticStatus.OK
+
+
+def test_diagnostics_control_not_held_in_another_usage_mode(ros):
+    """Navigation mode (the remote's app took it): control not held, WARN."""
+    robot = FakeM20(motion_state=RL)
+    robot.errors = []
+    robot.usage_mode = p.USAGE_NAVIGATION
+    rig = start(ros, robot)
+    assert wait_for(lambda: driver_status(rig, connected='true', control='not held'))
+    status = driver_status(rig, connected='true', control='not held')
+    assert status.level == diagnostic_msgs.DiagnosticStatus.WARN
+    assert 'control_right' in values_of(status)['control_detail']
+
+
+def test_diagnostics_without_a_robot_say_not_connected(ros):
+    """No robot: diagnostics at 1 Hz, connected false, ERROR; nothing crashes."""
+    rig = start(ros, port=9)                         # discard port: nothing answers
+    assert wait_for(lambda: driver_status(rig, connected='false'), timeout=4.0)
+    status = driver_status(rig, connected='false')
+    assert status.level == diagnostic_msgs.DiagnosticStatus.ERROR
+    assert values_of(status)['control'] == 'not held'
+
+
+def test_invalid_parameters_still_publish_diagnostics(ros):
+    """An invalid value: the <ns>/driver status is an ERROR naming it."""
+    rig = start(ros, cmd_rate_hz=0.0)
+    assert wait_for(lambda: driver_status(rig, connected='false'))
+    status = driver_status(rig, connected='false')
+    assert status.level == diagnostic_msgs.DiagnosticStatus.ERROR
+    assert 'cmd_rate_hz' in status.message
+
+
+def test_control_right_takes_back_a_takeover(ros):
+    """Takeover to navigation mode: control_right asks for regular mode, control held again."""
+    robot = FakeM20(motion_state=RL)
+    robot.errors = []
+    rig = start(ros, robot)
+    assert wait_for(lambda: rig.state(connected='true', usage_mode='regular'))
+    robot.usage_mode = p.USAGE_NAVIGATION                       # the app takes over
+    assert wait_for(lambda: driver_status(rig, control='not held'))
+    assert rig.state(usage_mode='navigation') is not None
+    start_time = time.monotonic()
+    response = rig.call('control_right')
+    assert response.success, response.message
+    assert 'control held' in response.message
+    assert [items['Mode'] for items in robot.since(start_time, p.USAGE_MODE)] == [0]
+    assert wait_for(lambda: driver_status(rig, control='held'))
+    assert rig.call('control_right').success                    # held: nothing sent
+    assert len(robot.since(start_time, p.USAGE_MODE)) == 1
+
+
+def test_control_right_fails_without_a_robot(ros):
+    """No reports: control_right says so."""
+    rig = start(ros, port=9)
+    response = rig.call('control_right')
+    assert not response.success and 'no reports' in response.message
+
+
+def test_odom_at_its_own_rate_between_reports(ros):
+    """odom_rate_hz 50 with motion reports at 20 Hz: about 50 Hz, the pose moving smoothly."""
+    rig = driving_rig(ros, odom_rate_hz=50.0)
+    rig.got['odom'].clear()
+    begin = time.monotonic()
+    time.sleep(2.0)
+    count = len(rig.got['odom'])
+    assert count >= 0.85 * 50.0 * (time.monotonic() - begin), count
+    odom = rig.got['odom'][-1]
+    assert odom.pose.covariance[0] > 0.0 and odom.twist.covariance[0] > 0.0
+
+
+def test_odom_stops_when_the_reports_stop(ros):
+    """The robot goes silent: no odom after state_timeout_sec."""
+    rig = driving_rig(ros)
+    rig.server.close()
+    time.sleep(1.5)
+    rig.got['odom'].clear()
+    time.sleep(0.5)
+    assert rig.got['odom'] == []
+
+
+def test_dock_undock_and_charge_state(ros):
+    """The dock service is charge_start, undock cancels or stops it; charge_state is latched."""
+    robot = FakeM20(motion_state=RL)
+    rig = start(ros, robot)
+    states = []
+    qos_mod = pytest.importorskip('rclpy.qos')
+    qos = qos_mod.QoSProfile(depth=1, reliability=qos_mod.ReliabilityPolicy.RELIABLE,
+                             durability=qos_mod.DurabilityPolicy.TRANSIENT_LOCAL)
+    std_msgs = pytest.importorskip('std_msgs.msg')
+    rig.listener.create_subscription(std_msgs.String, 'charge_state',
+                                     lambda msg: states.append(msg.data), qos)
+    assert wait_for(lambda: states and states[-1] == 'idle')
+    begin = time.monotonic()
+    response = rig.call('dock')
+    assert response.success, response.message
+    assert [items['Charge'] for items in robot.since(begin, p.CHARGE)] == [p.CHARGE_START]
+    assert 'charge_start' in rig.node._gate.holds
+    assert wait_for(lambda: states[-1] == 'docking')
+    assert rig.call('undock').success                           # docking: cancel
+    assert robot.since(begin, p.CHARGE)[-1]['Charge'] == p.CHARGE_CANCEL
+    assert wait_for(lambda: states[-1] == 'idle')
+    robot.charge = 2                                            # on the dock, charging
+    assert wait_for(lambda: states[-1] == 'charging')
+    assert wait_for(lambda: rig.got['battery'] and rig.got['battery'][-1].power_supply_status
+                    == sensor_msgs.BatteryState.POWER_SUPPLY_STATUS_CHARGING)
+    assert rig.got['battery'][-1].present
+    assert rig.call('undock').success                           # charging: leave the dock
+    assert robot.since(begin, p.CHARGE)[-1]['Charge'] == p.CHARGE_STOP
+    assert wait_for(lambda: states[-1] == 'undocking')
+    late = []                                                   # a late subscriber gets it
+    rig.listener.create_subscription(std_msgs.String, 'charge_state',
+                                     lambda msg: late.append(msg.data), qos)
+    assert wait_for(lambda: late == [states[-1]])
+
+
+def test_imu_relays_the_robots_imu_topic(ros):
+    """imu_source topic: imu appears with the first /IMU message, in imu_link, at its rate."""
+    topic = f'/imu_in_{os.getpid()}_{next(RIGS)}'
+    rig = driving_rig(ros, imu_source='topic', imu_input_topic=topic)
+    time.sleep(0.5)
+    assert rig.got['imu'] == []
+    assert not rig.node.count_publishers(rig.node.get_namespace() + '/imu')
+    source = rig.listener.create_publisher(sensor_msgs.Imu, topic, 10)
+    msg = sensor_msgs.Imu()
+    msg.header.frame_id = 'vendor_imu'
+    msg.angular_velocity.z = 0.25
+    begin = time.monotonic()
+    while time.monotonic() - begin < 1.0:
+        source.publish(msg)
+        time.sleep(0.01)
+    assert wait_for(lambda: len(rig.got['imu']) > 30)
+    imu = rig.got['imu'][-1]
+    assert imu.header.frame_id == 'imu_link' and imu.angular_velocity.z == 0.25
+    assert imu.header.stamp.sec != 0
+
+
+def test_imu_source_is_checked(ros):
+    """An unknown imu_source stops the driver before it contacts the robot."""
+    rig = start(ros, imu_source='vendor')
+    assert rig.node.invalid and rig.server.heartbeats == 0
+
+
+def test_contract_parameter_names_win(ros):
+    """cmd_timeout and control_frequency (contract names) set the watchdog and the rate."""
+    rig = start(ros, cmd_timeout=0.3, control_frequency=25.0)
+    assert not rig.node.invalid
+    assert rig.node._gate.config.cmd_timeout_sec == pytest.approx(0.3)
+    assert rig.node.get_parameter('cmd_timeout_sec').value == pytest.approx(0.5)  # as declared
+    assert rig.node._v['cmd_rate_hz'] == pytest.approx(25.0)
+    rig = start(ros)
+    assert rig.node.get_parameter('cmd_timeout').value == pytest.approx(0.5)      # the one in use
+    assert rig.node.get_parameter('control_frequency').value == pytest.approx(20.0)
+    assert start(ros, cmd_timeout=-1.0).node.invalid
+
+
+def driver_process(port: int, *extra: str):
+    """Start the installed driver as its own process against the fake robot."""
+    import subprocess
+    import sys
+    args = [sys.executable, '-m', 'm20_driver.driver_node', '--ros-args',
+            '-r', f'__ns:=/m20_proc_{os.getpid()}_{next(RIGS)}',
+            '-p', 'robot_ip:=127.0.0.1', '-p', f'robot_port:={port}',
+            '-p', 'local_ip:=127.0.0.1', '-p', 'imu_source:=protocol'] + list(extra)
+    return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@pytest.mark.parametrize('sig', ['SIGTERM', 'SIGINT'])
+def test_signal_sends_zeros_and_exits_within_2_s(sig):
+    """SIGTERM or SIGINT while driving and a service blocks: zeros out, exit within 2 s."""
+    import signal
+    robot = FakeM20(motion_state=RL)
+    server = FakeServer(robot, rate_scale=2.0)
+    process = driver_process(server.port, '-p', 'response_timeout_sec:=5.0')
+    try:
+        assert wait_for(lambda: server.heartbeats > 0, timeout=10.0)
+        # drive through the protocol: the driver's own cmd_vel needs a ROS publisher
+        rclpy.init()
+        node = rclpy.create_node('m20_signal_test')
+        ns = process.args[process.args.index('-r') + 1].split(':=')[1]
+        pub = node.create_publisher(geometry_msgs.Twist, f'{ns}/cmd_vel', 10)
+        client = node.create_client(Trigger, f'{ns}/lights_on')
+        assert client.wait_for_service(timeout_sec=10.0)
+        end = time.monotonic() + 1.0
+        while time.monotonic() < end:
+            pub.publish(twist())
+            time.sleep(0.05)
+        moving = time.monotonic()
+        while not any(i['X'] != 0.0 for i in robot.since(moving, p.AXIS)):
+            pub.publish(twist(0.5))
+            time.sleep(0.05)
+            assert time.monotonic() - moving < 10.0, 'never drove'
+        server.respond = False
+        client.call_async(Trigger.Request())             # blocks a service thread for 5 s
+        time.sleep(0.2)
+        pub.publish(twist(0.5))
+        stop = time.monotonic()
+        process.send_signal(getattr(signal, sig))
+        process.wait(timeout=5.0)
+        took = time.monotonic() - stop
+        node.destroy_node()
+        rclpy.shutdown()
+        assert took < 2.0, took
+        after = [items['X'] for items in robot.since(stop, p.AXIS)]
+        assert after and after[-1] == 0.0
+    finally:
+        if process.poll() is None:
+            process.kill()
+        server.close()
+
+
+# ---------------------------------------------------------------- velocity_via nav_cmd
+
+
+def nav_cmd_rig(ros, robot=None, **kwargs):
+    """Return a nav_cmd rig and the list of NavCmd messages it publishes."""
+    drdds = pytest.importorskip('drdds.msg')
+    topic = f'/nav_cmd_{os.getpid()}_{next(RIGS)}'
+    rig = start(ros, robot, velocity_via='nav_cmd', nav_cmd_topic=topic, **kwargs)
+    got = []
+    rig.listener.create_subscription(drdds.NavCmd, topic, got.append, 10)
+    return rig, got
+
+
+def test_nav_cmd_publishes_velocities_in_navigation_mode(ros):
+    """velocity_via nav_cmd: cmd_vel in m/s on /NAV_CMD at 10 Hz, zeros after, no axis."""
+    robot = FakeM20(motion_state=RL)
+    robot.usage_mode = p.USAGE_NAVIGATION
+    rig, got = nav_cmd_rig(ros, robot)
+    assert wait_for(lambda: rig.state(connected='true', usage_mode='navigation'))
+    assert wait_for(lambda: driver_status(rig, control='held'))
+    rig.stream(twist(), 0.3)
+    begin = time.monotonic()
+    rig.stream(twist(0.3, -0.1, 0.4), 2.0)
+    moving = [m for m in got if m.data.x_vel != 0.0]
+    assert moving, 'no NavCmd'
+    last = moving[-1]
+    assert last.data.x_vel == pytest.approx(0.3) and last.data.y_vel == pytest.approx(-0.1)
+    assert last.data.yaw_vel == pytest.approx(0.4) and last.header.timestamp.sec > 0
+    assert 15 <= len(moving) <= 25, len(moving)                    # about 10 Hz for 2 s
+    assert [i for i in robot.since(begin, p.AXIS)] == []           # no axis command at all
+    time.sleep(1.5)
+    assert got[-1].data.x_vel == 0.0                               # the stop burst
+    count = len(got)
+    time.sleep(0.5)
+    assert len(got) == count                                       # then silence
+
+
+def test_nav_cmd_regular_mode_is_a_takeover_and_control_right_asks_navigation(ros):
+    """With nav_cmd the needed mode is navigation: regular latches, control_right fixes it."""
+    robot = FakeM20(motion_state=RL)
+    robot.usage_mode = p.USAGE_NAVIGATION
+    robot.errors = []
+    rig, got = nav_cmd_rig(ros, robot)
+    assert wait_for(lambda: driver_status(rig, control='held'))
+    robot.usage_mode = p.USAGE_REGULAR
+    assert wait_for(lambda: driver_status(rig, control='not held'))
+    assert wait_for(lambda: rig.state(velocity='takeover (regular mode): hand back in the '
+                                      'app/remote or call navigation_mode'))
+    begin = time.monotonic()
+    response = rig.call('control_right')
+    assert response.success, response.message
+    assert [items['Mode'] for items in robot.since(begin, p.USAGE_MODE)] == [p.USAGE_NAVIGATION]
+    response = rig.call('regular_mode')                            # leaves navigation: a hold
+    assert response.success
+    assert 'regular_mode' in rig.node._gate.holds
+    assert rig.call('navigation_mode').success
+    assert 'regular_mode' not in rig.node._gate.holds
+
+
+def test_nav_cmd_without_drdds_does_not_start(ros):
+    """velocity_via nav_cmd where no drdds is installed: invalid, the robot is not contacted."""
+    try:
+        import drdds.msg  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        pytest.skip('drdds is installed here')
+    rig = start(ros, velocity_via='nav_cmd')
+    assert rig.node.invalid and any('drdds' in text for text in rig.node.invalid)
+    assert rig.server.heartbeats == 0
+
+
+def test_velocity_via_is_checked(ros):
+    """An unknown velocity_via stops the driver."""
+    rig = start(ros, velocity_via='protocol')
+    assert rig.node.invalid and rig.server.heartbeats == 0
